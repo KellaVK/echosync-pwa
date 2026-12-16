@@ -1,0 +1,467 @@
+import type { FingerValue, LensFactor, Orientation } from '../core/types';
+
+export interface VideoCaptureResult {
+  blob: Blob;
+  durationMs: number;
+  width: number;
+  height: number;
+  thumbnailDataUrl: string;
+}
+
+export function getTargetDimensions(orientation: Orientation): { width: number; height: number } {
+  // 1080p SDR target aspect ratio; 720x1280 / 1280x720 or 1080x1920 / 1920x1080
+  // Use 1080x1920 / 1920x1080 for crisp Apple-spec export
+  return orientation === 'portrait'
+    ? { width: 1080, height: 1920 }
+    : { width: 1920, height: 1080 };
+}
+
+export function getLensZoomMultiplier(lens: LensFactor): number {
+  switch (lens) {
+    case '0.5':
+      return 0.85;
+    case '1x':
+      return 1.0;
+    case '2':
+      return 1.85;
+  }
+}
+
+export function pickSupportedVideoMimeType(): string {
+  const candidates = [
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  for (const type of candidates) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type)) {
+      return type;
+    }
+  }
+  return '';
+}
+
+export class CameraEngine {
+  private stream: MediaStream | null = null;
+  private videoEl: HTMLVideoElement;
+  private facingMode: 'environment' | 'user' = 'environment';
+  private isSimulated = false;
+  private torchOn = false;
+  private lens: LensFactor = '1x';
+  private exposureBias = 0; // -1 to +1
+
+  // Clean offscreen canvas for aspect-locked, transform-applied, overlay-free video capture
+  private recordCanvas: HTMLCanvasElement;
+  private recordCtx: CanvasRenderingContext2D;
+  private drawRaf: number | null = null;
+  private recorder: MediaRecorder | null = null;
+  private chunks: Blob[] = [];
+  private recordStartMs = 0;
+  private simulatedFingerHint: FingerValue | null = null;
+  private simPhase = 0;
+
+  constructor(videoEl: HTMLVideoElement) {
+    this.videoEl = videoEl;
+    this.recordCanvas = document.createElement('canvas');
+    const ctx = this.recordCanvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('2D canvas context unavailable');
+    this.recordCtx = ctx;
+  }
+
+  get usingSimulatedFeed(): boolean {
+    return this.isSimulated;
+  }
+
+  get currentFacingMode(): 'environment' | 'user' {
+    return this.facingMode;
+  }
+
+  get isTorchOn(): boolean {
+    return this.torchOn;
+  }
+
+  setSimulatedFingerHint(fingers: FingerValue | null): void {
+    this.simulatedFingerHint = fingers;
+  }
+
+  setExposureBias(bias: number): void {
+    this.exposureBias = Math.max(-1, Math.min(1, bias));
+    this.videoEl.style.filter = `brightness(${(1 + this.exposureBias * 0.35).toFixed(2)})`;
+  }
+
+  setOrientation(orientation: Orientation): void {
+    this.videoEl.dataset.orientation = orientation;
+  }
+
+  async setLens(lens: LensFactor): Promise<void> {
+    this.lens = lens;
+    const track = this.stream?.getVideoTracks()[0];
+    if (track && typeof track.getCapabilities === 'function') {
+      const caps = track.getCapabilities() as MediaTrackCapabilities & {
+        zoom?: { min: number; max: number };
+      };
+      if (caps.zoom) {
+        const requested = lens === '0.5' ? caps.zoom.min : lens === '1x' ? 1 : Math.min(caps.zoom.max, 2);
+        const clamped = Math.max(caps.zoom.min, Math.min(caps.zoom.max, requested));
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: clamped } as unknown as MediaTrackConstraintSet],
+          });
+          return;
+        } catch {
+          // Fall back to digital viewfinder crop
+        }
+      }
+    }
+  }
+
+  async toggleTorch(): Promise<boolean> {
+    this.torchOn = !this.torchOn;
+    const track = this.stream?.getVideoTracks()[0];
+    if (track && typeof track.applyConstraints === 'function') {
+      try {
+        await track.applyConstraints({
+          advanced: [{ torch: this.torchOn } as unknown as MediaTrackConstraintSet],
+        });
+      } catch {
+        // Torch not supported on this device/lens; state stays tracked visually
+      }
+    }
+    return this.torchOn;
+  }
+
+  async startPreview(options: {
+    facingMode?: 'environment' | 'user';
+    demoMode?: boolean;
+  } = {}): Promise<{ ok: boolean; simulated: boolean; message?: string }> {
+    if (options.facingMode) {
+      this.facingMode = options.facingMode;
+    }
+
+    if (options.demoMode || !navigator.mediaDevices?.getUserMedia) {
+      this.activateSimulatedFeed();
+      return {
+        ok: true,
+        simulated: true,
+        message: 'Simulated camera preview active.',
+      };
+    }
+
+    this.stopPreviewStreamOnly();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: this.facingMode },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      });
+
+      this.stream = stream;
+      this.isSimulated = false;
+      this.videoEl.srcObject = stream;
+      this.videoEl.muted = true;
+      this.videoEl.playsInline = true;
+      await this.videoEl.play().catch(() => {});
+      await this.setLens(this.lens);
+      return { ok: true, simulated: false };
+    } catch {
+      this.activateSimulatedFeed();
+      return {
+        ok: true,
+        simulated: true,
+        message: 'Camera unavailable or denied — using simulated studio viewfinder.',
+      };
+    }
+  }
+
+  private activateSimulatedFeed(): void {
+    this.stopPreviewStreamOnly();
+    this.isSimulated = true;
+    // Keep videoEl clean; the viewfinder simulation canvas renders behind overlays when simulated
+  }
+
+  async flipCamera(demoMode: boolean): Promise<{ ok: boolean; simulated: boolean }> {
+    const next = this.facingMode === 'environment' ? 'user' : 'environment';
+    this.torchOn = false;
+    return this.startPreview({ facingMode: next, demoMode });
+  }
+
+  renderSimulatedFrame(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    isLivePicture = false,
+  ): void {
+    this.simPhase += 0.025;
+    const grad = ctx.createLinearGradient(0, 0, width, height);
+    grad.addColorStop(0, '#14171c');
+    grad.addColorStop(0.55, '#1e2229');
+    grad.addColorStop(1, '#0d0f13');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+
+    // Soft studio table / depth vignette
+    const rad = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.45,
+      width * 0.08,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72,
+    );
+    rad.addColorStop(0, 'rgba(255, 224, 178, 0.14)');
+    rad.addColorStop(0.5, 'rgba(130, 160, 200, 0.05)');
+    rad.addColorStop(1, 'rgba(0, 0, 0, 0.55)');
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle animated bokeh circles for natural live camera look
+    for (let i = 0; i < 4; i++) {
+      const bx = width * (0.25 + 0.5 * (0.5 + 0.4 * Math.sin(this.simPhase * 0.7 + i * 1.7)));
+      const by = height * (0.2 + 0.55 * (0.5 + 0.4 * Math.cos(this.simPhase * 0.5 + i * 2.1)));
+      const br = Math.min(width, height) * (0.09 + i * 0.02);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // In simulated demo mode during Picture Pass, draw clean raised fingers silhouette
+    // so the exported demo video genuinely demonstrates the illusion!
+    if (isLivePicture || this.simulatedFingerHint !== null) {
+      const count = this.simulatedFingerHint ?? 0;
+      ctx.save();
+      ctx.translate(width * 0.5, height * 0.62);
+      const scale = Math.min(width, height) / 700;
+      ctx.scale(scale, scale);
+
+      // Palm base
+      ctx.fillStyle = 'rgba(232, 196, 168, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(-72, -30, 144, 155, 44);
+      ctx.fill();
+
+      // Wrist
+      ctx.fillStyle = 'rgba(214, 178, 150, 0.84)';
+      ctx.fillRect(-46, 110, 92, 140);
+
+      // Fingers (1..5)
+      const fingerPositions = [
+        { x: -56, y: -150, w: 24, h: 135, angle: -0.14 },
+        { x: -24, y: -178, w: 25, h: 162, angle: -0.04 },
+        { x: 10, y: -186, w: 25, h: 170, angle: 0.03 },
+        { x: 43, y: -162, w: 23, h: 146, angle: 0.1 },
+        { x: -96, y: -56, w: 26, h: 98, angle: -0.58 },
+      ];
+
+      const raised = count >= 1 && count <= 5 ? count : 0;
+      for (let i = 0; i < raised; i++) {
+        const f = fingerPositions[i];
+        ctx.save();
+        ctx.translate(f.x, f.y + f.h * 0.5);
+        ctx.rotate(f.angle);
+        ctx.fillStyle = 'rgba(240, 206, 178, 0.94)';
+        ctx.beginPath();
+        ctx.roundRect(-f.w * 0.5, -f.h * 0.5, f.w, f.h, f.w * 0.48);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawCleanRecordingFrame(): void {
+    const { width, height } = this.recordCanvas;
+    const ctx = this.recordCtx;
+
+    if (this.isSimulated || this.videoEl.readyState < 2 || this.videoEl.videoWidth === 0) {
+      this.renderSimulatedFrame(ctx, width, height, true);
+      return;
+    }
+
+    const vw = this.videoEl.videoWidth;
+    const vh = this.videoEl.videoHeight;
+    const targetRatio = width / height;
+    const sourceRatio = vw / vh;
+
+    let sx = 0;
+    let sy = 0;
+    let sw = vw;
+    let sh = vh;
+
+    if (sourceRatio > targetRatio) {
+      sw = vh * targetRatio;
+      sx = (vw - sw) * 0.5;
+    } else {
+      sh = vw / targetRatio;
+      sy = (vh - sh) * 0.5;
+    }
+
+    const zoom = Math.max(1, getLensZoomMultiplier(this.lens));
+    if (zoom > 1) {
+      const zw = sw / zoom;
+      const zh = sh / zoom;
+      sx += (sw - zw) * 0.5;
+      sy += (sh - zh) * 0.5;
+      sw = zw;
+      sh = zh;
+    }
+
+    ctx.save();
+    ctx.filter = `brightness(${(1 + this.exposureBias * 0.35).toFixed(2)})`;
+    if (this.facingMode === 'user') {
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, width, height);
+    ctx.restore();
+  }
+
+  async startPictureRecording(options: {
+    orientation: Orientation;
+    lens: LensFactor;
+    onConfirmedStart: () => void;
+    onError: (msg: string) => void;
+  }): Promise<void> {
+    this.setOrientation(options.orientation);
+    this.lens = options.lens;
+    const dims = getTargetDimensions(options.orientation);
+    this.recordCanvas.width = dims.width;
+    this.recordCanvas.height = dims.height;
+    this.chunks = [];
+
+    // Paint initial frame so captureStream has immediate valid video pixels
+    this.drawCleanRecordingFrame();
+
+    const stream = this.recordCanvas.captureStream(30);
+    const mimeType = pickSupportedVideoMimeType();
+    try {
+      this.recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 6_000_000 })
+        : new MediaRecorder(stream, { videoBitsPerSecond: 6_000_000 });
+    } catch {
+      this.recorder = new MediaRecorder(stream);
+    }
+
+    const loop = () => {
+      this.drawCleanRecordingFrame();
+      this.drawRaf = requestAnimationFrame(loop);
+    };
+    this.drawRaf = requestAnimationFrame(loop);
+
+    this.recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        this.chunks.push(e.data);
+      }
+    };
+
+    this.recorder.onstart = () => {
+      this.recordStartMs = performance.now();
+      options.onConfirmedStart();
+    };
+
+    this.recorder.onerror = () => {
+      options.onError('Picture recorder encountered an interruption.');
+    };
+
+    this.recorder.start(200);
+  }
+
+  getRecordingElapsedMs(): number {
+    if (this.recordStartMs <= 0) return 0;
+    return Math.max(0, Math.round(performance.now() - this.recordStartMs));
+  }
+
+  async stopPictureRecording(): Promise<VideoCaptureResult> {
+    const recorder = this.recorder;
+    const elapsed = this.getRecordingElapsedMs();
+
+    if (this.drawRaf !== null) {
+      cancelAnimationFrame(this.drawRaf);
+      this.drawRaf = null;
+    }
+
+    const thumbnailDataUrl = this.captureThumbnailDataUrl();
+
+    if (!recorder || recorder.state === 'inactive') {
+      this.recorder = null;
+      throw new Error('Picture recorder was not active.');
+    }
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      recorder.onstop = () => {
+        const type = recorder.mimeType || 'video/webm';
+        resolve(new Blob(this.chunks, { type }));
+      };
+      recorder.onerror = () => reject(new Error('Picture stop failed.'));
+      recorder.stop();
+    });
+
+    this.recorder = null;
+    this.recordStartMs = 0;
+
+    return {
+      blob,
+      durationMs: Math.max(300, elapsed),
+      width: this.recordCanvas.width,
+      height: this.recordCanvas.height,
+      thumbnailDataUrl,
+    };
+  }
+
+  cancelPictureRecording(): void {
+    if (this.drawRaf !== null) {
+      cancelAnimationFrame(this.drawRaf);
+      this.drawRaf = null;
+    }
+    if (this.recorder && this.recorder.state !== 'inactive') {
+      try {
+        this.recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.recorder = null;
+    this.recordStartMs = 0;
+  }
+
+  captureThumbnailDataUrl(): string {
+    try {
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = 160;
+      thumbCanvas.height = 160;
+      const tCtx = thumbCanvas.getContext('2d');
+      if (!tCtx) return '';
+      const sw = this.recordCanvas.width;
+      const sh = this.recordCanvas.height;
+      const side = Math.min(sw, sh);
+      const sx = (sw - side) * 0.5;
+      const sy = (sh - side) * 0.5;
+      tCtx.drawImage(this.recordCanvas, sx, sy, side, side, 0, 0, 160, 160);
+      return thumbCanvas.toDataURL('image/jpeg', 0.8);
+    } catch {
+      return '';
+    }
+  }
+
+  private stopPreviewStreamOnly(): void {
+    if (this.stream) {
+      for (const t of this.stream.getTracks()) {
+        t.stop();
+      }
+      this.stream = null;
+    }
+    this.videoEl.srcObject = null;
+  }
+
+  dispose(): void {
+    this.cancelPictureRecording();
+    this.stopPreviewStreamOnly();
+  }
+}

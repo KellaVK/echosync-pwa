@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Camera" />
+    <title>EchoSync Camera</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/src/styles/apple-camera.css" />
+  </head>
+  <body>
+    <div id="app" class="camera-shell" data-mode="video" data-orientation="portrait">
+      <!-- Top Bar: Identical minimal iOS Camera icons / live red timer -->
+      <header class="cam-topbar" aria-label="Camera controls">
+        <div id="topbar-idle-icons" class="cam-topbar-icons">
+          <button
+            id="btn-flash"
+            type="button"
+            class="cam-top-icon-btn"
+            aria-label="Toggle flash"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path
+                d="M13 2L5 13h6l-1 9 9-12h-6l0-8z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linejoin="round"
+              />
+              <line
+                class="icon-slash"
+                x1="4"
+                y1="4"
+                x2="20"
+                y2="20"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            id="btn-live-badge"
+            type="button"
+            class="cam-top-icon-btn"
+            aria-label="Motion photo setting"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <circle
+                cx="12"
+                cy="12"
+                r="8.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-dasharray="2.2 2.2"
+              />
+              <circle
+                cx="12"
+                cy="12"
+                r="4.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+              />
+              <line
+                class="icon-slash"
+                x1="4"
+                y1="4"
+                x2="20"
+                y2="20"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <div id="topbar-live-timer" class="cam-topbar-live is-hidden" aria-hidden="true">
+          <div id="timer-pill" class="cam-timer-pill is-live">
+            <span id="timer-readout" class="cam-timer-digits">00:00</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Live Viewfinder Stage -->
+      <main class="cam-stage-wrap">
+        <div id="viewfinder" class="cam-viewfinder" tabindex="0" aria-label="Camera viewfinder">
+          <video
+            id="camera-video"
+            class="cam-video-feed"
+            autoplay
+            muted
+            playsinline
+          ></video>
+          <canvas id="sim-canvas" class="cam-sim-canvas" aria-hidden="true"></canvas>
+
+          <!-- Optional Rule of Thirds Grid (off by default) -->
+          <div id="grid-overlay" class="cam-grid is-hidden" aria-hidden="true">
+            <span class="grid-line grid-v1"></span>
+            <span class="grid-line grid-v2"></span>
+            <span class="grid-line grid-h1"></span>
+            <span class="grid-line grid-h2"></span>
+          </div>
+
+          <!-- Shutter flash feedback for Photo/Portrait -->
+          <div id="photo-flash-veil" class="photo-flash-veil" aria-hidden="true"></div>
+
+          <!-- Apple Camera Tap-to-Focus Reticle + Exposure Sun -->
+          <div id="focus-reticle" class="cam-focus-reticle is-hidden" aria-hidden="true">
+            <div class="focus-box">
+              <i class="tick t"></i>
+              <i class="tick b"></i>
+              <i class="tick l"></i>
+              <i class="tick r"></i>
+            </div>
+            <div class="exposure-track">
+              <div class="exposure-line"></div>
+              <div id="exposure-sun" class="exposure-sun">
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" fill="currentColor" />
+                  <path
+                    d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <!-- Lens Switcher Capsule (.5 / 1x / 2) -->
+          <div id="lens-bar" class="cam-lens-bar" role="group" aria-label="Camera lens zoom">
+            <button type="button" class="lens-btn" data-lens="0.5" aria-pressed="false">.5</button>
+            <button type="button" class="lens-btn is-active" data-lens="1x" aria-pressed="true">1x</button>
+            <button type="button" class="lens-btn" data-lens="2" aria-pressed="false">2</button>
+          </div>
+        </div>
+      </main>
+
+      <!-- Bottom Apple Camera Deck (exact 2-row layout from iOS Camera screenshot) -->
+      <footer class="cam-deck">
+        <!-- Row 1: Left Macro/Utility Circle · Center Shutter · Right 6-Dot Menu Circle -->
+        <div class="cam-shutter-row">
+          <div class="shutter-slot-left">
+            <button
+              id="btn-macro"
+              type="button"
+              class="cam-circle-btn is-yellow-outline"
+              aria-label="Toggle framing grid"
+              aria-pressed="false"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <path
+                  d="M12 19.5V12.5"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M12 14c-3.3 0-5.5-2.1-5.5-5.3 0-1.4.4-2.7 1.1-3.6l2.5 2.1L12 4.5l1.9 2.7 2.5-2.1c.7.9 1.1 2.2 1.1 3.6 0 3.2-2.2 5.3-5.5 5.3z"
+                  fill="currentColor"
+                />
+              </svg>
+            </button>
+          </div>
+
+          <div class="shutter-slot-center">
+            <button
+              id="btn-shutter"
+              type="button"
+              class="cam-shutter-btn"
+              aria-label="Record"
+              data-state="ready"
+            >
+              <span class="shutter-ring" aria-hidden="true">
+                <span class="shutter-core"></span>
+              </span>
+            </button>
+          </div>
+
+          <div class="shutter-slot-right">
+            <button
+              id="btn-settings"
+              type="button"
+              class="cam-circle-btn"
+              command="show-modal"
+              commandfor="dialog-settings"
+              aria-label="Camera options"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <circle cx="7" cy="9" r="1.7" fill="currentColor" />
+                <circle cx="12" cy="9" r="1.7" fill="currentColor" />
+                <circle cx="17" cy="9" r="1.7" fill="currentColor" />
+                <circle cx="7" cy="15" r="1.7" fill="currentColor" />
+                <circle cx="12" cy="15" r="1.7" fill="currentColor" />
+                <circle cx="17" cy="15" r="1.7" fill="currentColor" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Row 2: Left Circular Photos Thumbnail · Center Mode Pill · Right Flip Circle -->
+        <div class="cam-bottom-row">
+          <button
+            id="btn-last-clip"
+            type="button"
+            class="cam-thumb-circle"
+            aria-label="Open Photos viewer"
+          >
+            <img id="thumb-img" class="thumb-img is-hidden" alt="Latest capture" />
+            <span id="thumb-empty" class="thumb-empty" aria-hidden="true"></span>
+          </button>
+
+          <nav id="mode-carousel" class="cam-mode-pill" aria-label="Capture mode">
+            <button type="button" class="mode-btn is-active" data-mode="video">VIDEO</button>
+            <button type="button" class="mode-btn" data-mode="photo">PHOTO</button>
+            <button type="button" class="mode-btn" data-mode="portrait">PORTRAIT</button>
+          </nav>
+
+          <button
+            id="btn-flip"
+            type="button"
+            class="cam-circle-btn sm"
+            aria-label="Flip front and rear camera"
+          >
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path
+                d="M7 10a5 5 0 0 1 8.9-2.8L18 9M17 4.5V9h-4.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M17 14a5 5 0 0 1-8.9 2.8L6 15M7 19.5V15h4.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </footer>
+
+      <!-- Photos Viewer Overlay (opened from bottom-left thumbnail) -->
+      <section
+        id="review-screen"
+        class="overlay-screen is-hidden"
+        aria-label="Clip viewer"
+      >
+        <header id="review-header" class="sheet-header">
+          <button id="btn-review-done" type="button" class="sheet-text-btn">
+            Camera
+          </button>
+          <h1 class="sheet-title">Video</h1>
+          <button id="btn-audience-view" type="button" class="sheet-text-btn accent-yellow">
+            Full Screen
+          </button>
+        </header>
+
+        <div class="review-player-wrap">
+          <video id="review-video" class="review-video" playsinline></video>
+          <img id="review-photo" class="review-video is-hidden" alt="Captured photo" />
+          <audio id="review-audio" class="is-hidden"></audio>
+
+          <button
+            id="btn-exit-audience"
+            type="button"
+            class="audience-exit-pill is-hidden"
+            aria-label="Exit full screen"
+          >
+            Done
+          </button>
+        </div>
+
+        <div id="review-controls" class="review-controls">
+          <div id="review-scrub-row" class="review-scrub-row">
+            <button id="btn-review-play" type="button" class="editor-play-btn" aria-label="Play or pause">
+              <svg id="review-play-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path d="M7 5l12 7-12 7V5z" fill="currentColor" />
+              </svg>
+            </button>
+            <div id="review-scrubber" class="review-scrubber" role="slider" tabindex="0" aria-label="Playback scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="review-scrub-bg"></div>
+              <div id="review-scrub-fill" class="review-scrub-fill"></div>
+            </div>
+            <span id="review-time" class="editor-time">00:00 / 00:00</span>
+          </div>
+
+          <div class="review-actions-grid">
+            <button id="btn-save-clip" type="button" class="review-btn primary">
+              Save Video
+            </button>
+            <button id="btn-share-clip" type="button" class="review-btn secondary">
+              Share
+            </button>
+          </div>
+
+          <div id="save-receipt" class="save-receipt is-hidden" role="status"></div>
+        </div>
+      </section>
+
+      <!-- Hidden Live Region for Accessibility -->
+      <p class="visually-hidden">Status announcements</p>
+      <div id="sr-live" class="visually-hidden" aria-live="assertive"></div>
+    </div>
+
+    <!-- Performer Settings Dialog (triggered by the 6-dot button) -->
+    <dialog id="dialog-settings" closedby="any" aria-labelledby="settings-title" class="ios-dialog">
+      <div class="dialog-sheet">
+        <header class="dialog-head">
+          <h1 id="settings-title">Camera Options</h1>
+          <form method="dialog">
+            <button type="submit" value="close" class="dialog-done-btn" autofocus>Done</button>
+          </form>
+        </header>
+        <div class="dialog-content">
+          <div class="setting-group">
+            <div class="setting-row-head">
+              <label for="input-audio-shift">Auto Audio Time Shift</label>
+              <span id="audio-shift-value" class="setting-val">+1.50 s</span>
+            </div>
+            <input
+              id="input-audio-shift"
+              type="range"
+              min="-3000"
+              max="3500"
+              step="100"
+              value="1500"
+              class="setting-slider"
+            />
+            <p class="setting-help">
+              Automatically offsets Pass 1 audio relative to Pass 2 video by this fixed duration with zero manual markers.
+            </p>
+          </div>
+
+          <div class="setting-toggles">
+            <button id="btn-toggle-pass2-audio" type="button" class="setting-toggle-row" aria-pressed="false">
+              <span>Play Pass 1 Audio During Pass 2</span>
+              <span id="val-pass2-audio" class="toggle-pill">Off</span>
+            </button>
+            <button id="btn-toggle-orientation" type="button" class="setting-toggle-row">
+              <span>Aspect Ratio</span>
+              <span id="val-orientation" class="toggle-pill">9:16</span>
+            </button>
+            <button id="btn-toggle-grid" type="button" class="setting-toggle-row" aria-pressed="false">
+              <span>Composition Grid</span>
+              <span id="val-grid" class="toggle-pill">Off</span>
+            </button>
+            <button id="btn-toggle-demo" type="button" class="setting-toggle-row" aria-pressed="false">
+              <span>Studio Demo Mode (No Mic/Cam)</span>
+              <span id="val-demo" class="toggle-pill">Off</span>
+            </button>
+          </div>
+
+          <div class="dialog-actions-row">
+            <button id="btn-reset-session" type="button" class="dialog-action-btn">
+              Reset Current Pass
+            </button>
+            <button id="btn-delete-export" type="button" class="dialog-action-btn danger">
+              Clear Saved Clip
+            </button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
