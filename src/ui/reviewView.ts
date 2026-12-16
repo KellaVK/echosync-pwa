@@ -279,7 +279,10 @@ export class ReviewView {
         exportMimeType: item.mimeType,
         exportFileName: item.fileName,
         saveStatus: item.savedToDevice ? 'saved' : 'none',
-        interruptionNote: null,
+        interruptionNote:
+          item.offsetApplied === false
+            ? `Offset not applied: ${item.compositionError || 'audio composition failed'}`
+            : null,
         updatedAt: item.createdAt,
       },
       exportBlob: item.blob,
@@ -366,7 +369,11 @@ export class ReviewView {
       return;
     }
 
-    if (manifest.saveStatus === 'saved') {
+    if (manifest.interruptionNote) {
+      this.receiptEl.classList.remove('is-hidden');
+      this.receiptEl.classList.add('is-error');
+      this.receiptEl.textContent = manifest.interruptionNote;
+    } else if (manifest.saveStatus === 'saved') {
       this.receiptEl.classList.remove('is-hidden', 'is-error');
       this.receiptEl.textContent = 'Saved';
     } else if (manifest.saveStatus === 'failed') {

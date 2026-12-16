@@ -1,5 +1,5 @@
 import type { FingerValue, LensFactor, Orientation } from '../core/types';
-import { getUnlockedAudioContext } from './audioContext';
+import { ensureAudioContextRunning, getUnlockedAudioContext } from './audioContext';
 
 export interface SinglePassCaptureResult {
   videoBlob: Blob;
@@ -311,26 +311,26 @@ export class CameraEngine {
   }
 
   private async acquireAudioStream(demoMode: boolean): Promise<MediaStream> {
-    if (!demoMode && navigator.mediaDevices?.getUserMedia) {
-      try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          },
-          video: false,
-        });
-        return this.micStream;
-      } catch {
-        // Fallback to synthesized demo stream if mic denied/unavailable
+    if (!demoMode) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone API unavailable. Enable Studio Demo Mode in settings to simulate audio.');
       }
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        video: false,
+      });
+      if (this.micStream.getAudioTracks().length === 0) {
+        throw new Error('Microphone stream returned no active audio tracks.');
+      }
+      return this.micStream;
     }
 
     const ctx = getUnlockedAudioContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => {});
-    }
+    await ensureAudioContextRunning(ctx);
 
     const dest = ctx.createMediaStreamDestination();
     const gain = ctx.createGain();
@@ -379,12 +379,26 @@ export class CameraEngine {
 
     this.drawCleanRecordingFrame();
     const canvasStream = this.recordCanvas.captureStream(30);
-    const audioStream = await this.acquireAudioStream(options.demoMode);
+    let audioStream: MediaStream;
+    try {
+      audioStream = await this.acquireAudioStream(options.demoMode);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Microphone access was denied or unavailable.';
+      options.onError(msg);
+      return;
+    }
 
-    // Re-resume unlocked AudioContext in case iOS AVAudioSession switched route during getUserMedia
-    const ctx = getUnlockedAudioContext();
-    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
-      await ctx.resume().catch(() => {});
+    // Re-resume unlocked AudioContext if demo mode or compositor needs it running
+    if (options.demoMode) {
+      const ctx = getUnlockedAudioContext();
+      try {
+        await ensureAudioContextRunning(ctx);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'AudioContext failed to start.';
+        options.onError(msg);
+        return;
+      }
     }
 
     const combinedStream = new MediaStream([

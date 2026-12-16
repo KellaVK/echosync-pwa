@@ -55,6 +55,7 @@ class EchoSyncCameraApp {
 
   private focusReticle = document.getElementById('focus-reticle') as HTMLElement;
   private exposureSun = document.getElementById('exposure-sun') as HTMLElement;
+  private errorPill = document.getElementById('cam-error-pill') as HTMLButtonElement;
   private lensBar = document.getElementById('lens-bar') as HTMLElement;
   private modeCarousel = document.getElementById('mode-carousel') as HTMLElement;
 
@@ -259,6 +260,10 @@ class EchoSyncCameraApp {
     // Bottom-left Circular Photos Thumbnail
     this.lastClipBtn.addEventListener('click', () => {
       void this.openViewer();
+    });
+
+    this.errorPill.addEventListener('click', () => {
+      this.errorPill.classList.add('is-hidden');
     });
 
     // Secret Settings Controls
@@ -491,6 +496,7 @@ class EchoSyncCameraApp {
     this.timerReadout.textContent = '00:00';
     this.setRecordingChrome(true);
 
+    this.errorPill.classList.add('is-hidden');
     await this.camera.startSinglePassRecording({
       orientation: this.settings.orientation,
       lens: this.settings.lens,
@@ -510,10 +516,12 @@ class EchoSyncCameraApp {
         };
         this.timerRaf = requestAnimationFrame(tick);
       },
-      onError: () => {
+      onError: (msg) => {
         this.isRecordingSinglePass = false;
         this.setIdleChrome();
         this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
+        this.errorPill.textContent = msg;
+        this.errorPill.classList.remove('is-hidden');
       },
     });
   }
@@ -590,6 +598,8 @@ class EchoSyncCameraApp {
         thumbnailDataUrl: this.mediaData.thumbnailDataUrl ?? null,
         favorite: false,
         savedToDevice: false,
+        offsetApplied: true,
+        compositionError: null,
         createdAt: Date.now(),
       };
       await saveGalleryItem(newItem);
@@ -607,12 +617,14 @@ class EchoSyncCameraApp {
       if (this.settings.autoSaveClip) {
         await this.triggerDirectDownload(newItem);
       }
-    } catch {
-      // Fallback: save raw recording if composition threw so the user never loses a take
+    } catch (err) {
+      // Explicit raw fallback: mark offsetApplied=false so failure is never masked as shifted
+      const reason =
+        err instanceof Error ? err.message : 'Audio offset composition failed';
       const rawItem: GalleryItem = {
         id: `vid-${Date.now()}`,
         kind: 'video',
-        fileName: `IMG_${Math.floor(1000 + Math.random() * 9000)}.${videoBlob.type.includes('mp4') ? 'mp4' : 'webm'}`,
+        fileName: `RAW_${Math.floor(1000 + Math.random() * 9000)}.${videoBlob.type.includes('mp4') ? 'mp4' : 'webm'}`,
         mimeType: videoBlob.type.split(';')[0] || 'video/mp4',
         durationMs,
         orientation: this.settings.orientation,
@@ -620,12 +632,16 @@ class EchoSyncCameraApp {
         thumbnailDataUrl: this.mediaData?.thumbnailDataUrl ?? null,
         favorite: false,
         savedToDevice: false,
+        offsetApplied: false,
+        compositionError: reason,
         createdAt: Date.now(),
       };
       await saveGalleryItem(rawItem);
       this.gallery = await loadGalleryItems();
       this.selectedItem = rawItem;
       this.updateLastClipThumbnail();
+      this.errorPill.textContent = `Offset not applied: ${reason}`;
+      this.errorPill.classList.remove('is-hidden');
       if (this.reviewView.isOpen()) {
         this.reviewView.setRenderProgress(false);
         this.reviewView.renderFilmstrip(this.gallery, rawItem.id);
@@ -739,10 +755,17 @@ class EchoSyncCameraApp {
   }
 
   private registerServiceWorker(): void {
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
-      });
+    if (!('serviceWorker' in navigator)) return;
+    const register = () => {
+      navigator.serviceWorker
+        .register('./sw.js')
+        .then((reg) => reg.update().catch(() => {}))
+        .catch(() => {});
+    };
+    if (document.readyState === 'complete') {
+      register();
+    } else {
+      window.addEventListener('load', register, { once: true });
     }
   }
 }

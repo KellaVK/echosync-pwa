@@ -1,7 +1,7 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { TIMING_CONSTANTS, computeAutoSyncPlan } from '../core/timing';
 import type { Orientation } from '../core/types';
-import { getUnlockedAudioContext } from './audioContext';
+import { ensureAudioContextRunning, getUnlockedAudioContext } from './audioContext';
 import { decodeAudioBlob } from './audioEngine';
 import { getTargetDimensions } from './cameraEngine';
 
@@ -434,9 +434,7 @@ async function composeWithMediaRecorderFallback(
   const targetDurationMs = plan.outputDurationMs;
 
   const audioCtx = getUnlockedAudioContext();
-  if (audioCtx.state === 'suspended' || (audioCtx.state as string) === 'interrupted') {
-    await audioCtx.resume().catch(() => {});
-  }
+  await ensureAudioContextRunning(audioCtx);
 
   try {
     const resampled = resampleMono(

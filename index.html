@@ -141,6 +141,14 @@
             </div>
           </div>
 
+          <!-- Explicit Error Pill (hidden during normal use; shown only on mic/recorder error) -->
+          <button
+            id="cam-error-pill"
+            type="button"
+            class="cam-error-pill is-hidden"
+            aria-live="assertive"
+          ></button>
+
           <!-- Lens Switcher Capsule (.5 / 1x / 2) -->
           <div id="lens-bar" class="cam-lens-bar" role="group" aria-label="Camera lens zoom">
             <button type="button" class="lens-btn" data-lens="0.5" aria-pressed="false">.5</button>

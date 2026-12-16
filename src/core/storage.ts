@@ -123,6 +123,8 @@ export interface GalleryItem {
   thumbnailDataUrl: string | null;
   favorite: boolean;
   savedToDevice: boolean;
+  offsetApplied?: boolean;
+  compositionError?: string | null;
   createdAt: number;
 }
 

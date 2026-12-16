@@ -277,6 +277,22 @@ button:disabled {
 }
 
 /* Apple Camera Lens Selector Capsule (.5 / 1x / 2) */
+.cam-error-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  max-width: calc(100% - 28px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(255, 59, 48, 0.9);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+
 .cam-lens-bar {
   position: absolute;
   bottom: 14px;

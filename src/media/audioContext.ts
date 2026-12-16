@@ -26,3 +26,16 @@ export function getUnlockedAudioContext(): AudioContext {
 
   return sharedCtx;
 }
+
+/**
+ * Ensures the AudioContext actually reaches `running` before media capture or composition starts.
+ * Throws explicitly if `resume()` rejects or the context remains suspended/interrupted.
+ */
+export async function ensureAudioContextRunning(ctx: AudioContext): Promise<void> {
+  if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+    await ctx.resume();
+  }
+  if ((ctx.state as string) !== 'running') {
+    throw new Error(`AudioContext failed to reach running state (state: ${ctx.state})`);
+  }
+}
