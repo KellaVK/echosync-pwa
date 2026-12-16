@@ -52,7 +52,7 @@
             id="btn-live-badge"
             type="button"
             class="cam-top-icon-btn"
-            aria-label="Motion photo setting"
+            aria-label="Live Photo"
             aria-pressed="false"
           >
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
@@ -193,12 +193,11 @@
 
           <div class="shutter-slot-right">
             <button
-              id="btn-settings"
+              id="btn-styles-grid"
               type="button"
               class="cam-circle-btn"
-              command="show-modal"
-              commandfor="dialog-settings"
-              aria-label="Camera options"
+              aria-label="Camera styles"
+              aria-pressed="false"
             >
               <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
                 <circle cx="7" cy="9" r="1.7" fill="currentColor" />
@@ -346,15 +345,11 @@
               class="setting-slider"
             />
             <p class="setting-help">
-              Automatically offsets Pass 1 audio relative to Pass 2 video by this fixed duration with zero manual markers.
+              Splits audio from the recorded video and automatically shifts the audio track by this offset.
             </p>
           </div>
 
           <div class="setting-toggles">
-            <button id="btn-toggle-pass2-audio" type="button" class="setting-toggle-row" aria-pressed="false">
-              <span>Play Pass 1 Audio During Pass 2</span>
-              <span id="val-pass2-audio" class="toggle-pill">Off</span>
-            </button>
             <button id="btn-toggle-orientation" type="button" class="setting-toggle-row">
               <span>Aspect Ratio</span>
               <span id="val-orientation" class="toggle-pill">9:16</span>
@@ -370,8 +365,8 @@
           </div>
 
           <div class="dialog-actions-row">
-            <button id="btn-reset-session" type="button" class="dialog-action-btn">
-              Reset Current Pass
+            <button id="btn-reapply-offset" type="button" class="dialog-action-btn">
+              Re-Apply Offset
             </button>
             <button id="btn-delete-export" type="button" class="dialog-action-btn danger">
               Clear Saved Clip

@@ -46,15 +46,10 @@ export function computeAutoSyncPlan(
   const shift = Math.round(audioShiftMs);
 
   if (shift >= 0) {
-    const shiftedAudioEnd = safeSound + shift;
-    const outputDurationMs = Math.max(
-      500,
-      Math.min(shiftedAudioEnd, Math.max(safePicture, safeSound)),
-    );
     return {
       audioDelayMs: shift,
       audioTrimStartMs: 0,
-      outputDurationMs,
+      outputDurationMs: safePicture,
     };
   }
 

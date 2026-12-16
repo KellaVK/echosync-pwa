@@ -124,12 +124,12 @@ describe('EchoSync Timing & Choreography Engine', () => {
     expect(formatTimeDetailed(4720)).toBe('00:04.72');
   });
 
-  it('computes automatic audio time-shift alignment with zero marker inputs', () => {
-    const pos = computeAutoSyncPlan(8000, 9500, 1500);
+  it('computes automatic audio time-shift alignment for single-pass split', () => {
+    const pos = computeAutoSyncPlan(8000, 8000, 1500);
     expect(pos).toEqual({
       audioDelayMs: 1500,
       audioTrimStartMs: 0,
-      outputDurationMs: 9500,
+      outputDurationMs: 8000,
     });
 
     const neg = computeAutoSyncPlan(8000, 8000, -1200);

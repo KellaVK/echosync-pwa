@@ -139,9 +139,17 @@ function buildTimeShiftedPcm(
   return out;
 }
 
+async function decodeSplitAudio(options: CompositeOptions) {
+  try {
+    return await decodeAudioBlob(options.pictureBlob);
+  } catch {
+    return await decodeAudioBlob(options.soundBlob);
+  }
+}
+
 async function composeWithWebCodecs(options: CompositeOptions): Promise<CompositeResult> {
   const { width, height } = getTargetDimensions(options.orientation);
-  const { audioBuffer, durationMs: decodedAudioMs } = await decodeAudioBlob(options.soundBlob);
+  const { audioBuffer, durationMs: decodedAudioMs } = await decodeSplitAudio(options);
   const soundDur = Math.max(500, decodedAudioMs || options.soundDurationMs);
   const plan = computeAutoSyncPlan(
     soundDur,
@@ -282,7 +290,7 @@ async function composeWithMediaRecorderFallback(
   options: CompositeOptions,
 ): Promise<CompositeResult> {
   const { width, height } = getTargetDimensions(options.orientation);
-  const { audioBuffer, durationMs: decodedAudioMs } = await decodeAudioBlob(options.soundBlob);
+  const { audioBuffer, durationMs: decodedAudioMs } = await decodeSplitAudio(options);
   const soundDur = Math.max(500, decodedAudioMs || options.soundDurationMs);
   const plan = computeAutoSyncPlan(
     soundDur,

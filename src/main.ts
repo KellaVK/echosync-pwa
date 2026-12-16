@@ -2,7 +2,6 @@ import { SessionCoordinator } from './core/stateMachine';
 import {
   deleteDraftData,
   deleteLocalExportData,
-  loadActiveManifest,
   loadLastClip,
   loadMediaData,
   loadSettings,
@@ -19,7 +18,6 @@ import type {
   MediaStoreData,
   SessionSettings,
 } from './core/types';
-import { SoundPassRecorder } from './media/audioEngine';
 import { CameraEngine, getLensZoomMultiplier } from './media/cameraEngine';
 import { composeEchoSyncClip } from './media/compositor';
 import { setupDialogPolyfills } from './ui/notifications';
@@ -46,6 +44,7 @@ class EchoSyncCameraApp {
   private flashBtn = document.getElementById('btn-flash') as HTMLButtonElement;
   private liveBadgeBtn = document.getElementById('btn-live-badge') as HTMLButtonElement;
   private macroBtn = document.getElementById('btn-macro') as HTMLButtonElement;
+  private stylesGridBtn = document.getElementById('btn-styles-grid') as HTMLButtonElement;
   private shutterBtn = document.getElementById('btn-shutter') as HTMLButtonElement;
   private flipBtn = document.getElementById('btn-flip') as HTMLButtonElement;
   private lastClipBtn = document.getElementById('btn-last-clip') as HTMLButtonElement;
@@ -57,29 +56,28 @@ class EchoSyncCameraApp {
   private lensBar = document.getElementById('lens-bar') as HTMLElement;
   private modeCarousel = document.getElementById('mode-carousel') as HTMLElement;
 
-  // Hidden performer settings dialog controls
+  // Secret settings dialog (only accessible via triple-tap on Live Photo icon)
+  private settingsDialog = document.getElementById('dialog-settings') as HTMLDialogElement;
   private audioShiftInput = document.getElementById('input-audio-shift') as HTMLInputElement;
   private audioShiftValue = document.getElementById('audio-shift-value') as HTMLElement;
-  private togglePass2AudioBtn = document.getElementById('btn-toggle-pass2-audio') as HTMLButtonElement;
-  private valPass2Audio = document.getElementById('val-pass2-audio') as HTMLElement;
   private toggleOrientationBtn = document.getElementById('btn-toggle-orientation') as HTMLButtonElement;
   private valOrientation = document.getElementById('val-orientation') as HTMLElement;
   private toggleGridBtn = document.getElementById('btn-toggle-grid') as HTMLButtonElement;
   private valGrid = document.getElementById('val-grid') as HTMLElement;
   private toggleDemoBtn = document.getElementById('btn-toggle-demo') as HTMLButtonElement;
   private valDemo = document.getElementById('val-demo') as HTMLElement;
+  private reapplyOffsetBtn = document.getElementById('btn-reapply-offset') as HTMLButtonElement;
 
   private camera: CameraEngine;
-  private soundRecorder = new SoundPassRecorder();
   private reviewView: ReviewView;
 
   private uiMode: CameraUiMode = 'video';
+  private isRecordingSinglePass = false;
   private isComposing = false;
   private composePromise: Promise<void> | null = null;
-  private pass2AudioEl: HTMLAudioElement | null = null;
-  private pass2AudioUrl: string | null = null;
   private timerRaf: number | null = null;
   private focusFadeTimer: number | null = null;
+  private livePhotoTapTimes: number[] = [];
 
   constructor() {
     this.camera = new CameraEngine(this.videoEl);
@@ -102,8 +100,7 @@ class EchoSyncCameraApp {
     this.bindUIEvents();
     this.applySettingsToUI();
 
-    const [savedManifest, savedMedia, lastClip] = await Promise.all([
-      loadActiveManifest(),
+    const [savedMedia, lastClip] = await Promise.all([
       loadMediaData(),
       loadLastClip(),
     ]);
@@ -111,13 +108,7 @@ class EchoSyncCameraApp {
     this.mediaData = savedMedia;
     this.lastClip = lastClip;
     this.updateLastClipThumbnail();
-
-    if (savedManifest && savedManifest.hasSoundTake && !savedManifest.hasPictureTake) {
-      // Pass 1 audio already captured; ready silently for Pass 2 video
-      this.coordinator.restoreManifest(savedManifest);
-    } else {
-      this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
-    }
+    this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
 
     await this.startCameraPreview();
     this.startSimulatedLoop();
@@ -130,15 +121,36 @@ class EchoSyncCameraApp {
       this.flashBtn.setAttribute('aria-pressed', String(active));
     });
 
+    // Live Photo icon: single/double tap toggles Live Photo state;
+    // ONLY triple-tap within 750ms opens the secret Camera Options dialog
     this.liveBadgeBtn.addEventListener('click', () => {
+      const now = performance.now();
+      this.livePhotoTapTimes = this.livePhotoTapTimes.filter((t) => now - t <= 750);
+      this.livePhotoTapTimes.push(now);
+
+      if (this.livePhotoTapTimes.length >= 3) {
+        this.livePhotoTapTimes = [];
+        if (!this.settingsDialog.open) {
+          this.applySettingsToUI();
+          this.settingsDialog.showModal();
+        }
+        return;
+      }
+
       const next = this.liveBadgeBtn.getAttribute('aria-pressed') !== 'true';
       this.liveBadgeBtn.setAttribute('aria-pressed', String(next));
     });
 
+    // Macro button acts identically to Apple Camera's harmless toggle
     this.macroBtn.addEventListener('click', () => {
-      this.settings.showGrid = !this.settings.showGrid;
-      saveSettings(this.settings);
-      this.applySettingsToUI();
+      const next = this.macroBtn.getAttribute('aria-pressed') !== 'true';
+      this.macroBtn.setAttribute('aria-pressed', String(next));
+    });
+
+    // 6-dot styles button acts identically to Apple Camera's visual style toggle (never opens settings)
+    this.stylesGridBtn.addEventListener('click', () => {
+      const next = this.stylesGridBtn.getAttribute('aria-pressed') !== 'true';
+      this.stylesGridBtn.setAttribute('aria-pressed', String(next));
     });
 
     // Tap-to-focus yellow reticle + vertical exposure drag
@@ -170,8 +182,7 @@ class EchoSyncCameraApp {
     // Lens Switcher (.5 / 1x / 2)
     this.lensBar.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.lens-btn');
-      if (!btn) return;
-      if (this.isCurrentlyRecording()) return;
+      if (!btn || this.isRecordingSinglePass) return;
       const lens = btn.dataset.lens as LensFactor;
       if (!lens) return;
       this.settings.lens = lens;
@@ -183,7 +194,7 @@ class EchoSyncCameraApp {
     // Mode Pill (VIDEO | PHOTO | PORTRAIT)
     this.modeCarousel.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.mode-btn');
-      if (!btn || this.isCurrentlyRecording()) return;
+      if (!btn || this.isRecordingSinglePass) return;
       const mode = btn.dataset.mode as CameraUiMode;
       if (!mode) return;
       this.setUiMode(mode);
@@ -196,7 +207,7 @@ class EchoSyncCameraApp {
 
     // Flip Camera
     this.flipBtn.addEventListener('click', async () => {
-      if (this.isCurrentlyRecording()) return;
+      if (this.isRecordingSinglePass) return;
       await this.camera.flipCamera(this.settings.demoMode);
       this.applySettingsToUI();
     });
@@ -206,21 +217,15 @@ class EchoSyncCameraApp {
       void this.openViewer();
     });
 
-    // Hidden Performer Settings inside 6-Dot Menu
+    // Secret Settings Controls (inside triple-tap Live Photo dialog)
     this.audioShiftInput.addEventListener('input', () => {
       this.settings.audioShiftMs = Number(this.audioShiftInput.value);
       saveSettings(this.settings);
       this.applySettingsToUI();
     });
 
-    this.togglePass2AudioBtn.addEventListener('click', () => {
-      this.settings.pass2AudioPlayback = !this.settings.pass2AudioPlayback;
-      saveSettings(this.settings);
-      this.applySettingsToUI();
-    });
-
     this.toggleOrientationBtn.addEventListener('click', () => {
-      if (this.isCurrentlyRecording()) return;
+      if (this.isRecordingSinglePass) return;
       this.settings.orientation =
         this.settings.orientation === 'portrait' ? 'landscape' : 'portrait';
       saveSettings(this.settings);
@@ -240,36 +245,37 @@ class EchoSyncCameraApp {
       await this.startCameraPreview();
     });
 
-    document.getElementById('btn-reset-session')?.addEventListener('click', async () => {
-      await deleteDraftData();
-      this.mediaData = null;
-      this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
-      this.setIdleChrome();
+    this.reapplyOffsetBtn.addEventListener('click', async () => {
+      const videoBlob = this.mediaData?.pictureBlob;
+      const audioBlob = this.mediaData?.soundBlob;
+      if (!videoBlob || !audioBlob) return;
+      const snap = this.coordinator.snapshot;
+      const dur = snap.pictureDurationMs || this.lastClip?.durationMs || 4000;
+      this.reapplyOffsetBtn.disabled = true;
+      this.reapplyOffsetBtn.textContent = 'Applying…';
+      try {
+        await this.composeFromSinglePass(snap.attemptId, videoBlob, audioBlob, dur);
+      } finally {
+        this.reapplyOffsetBtn.disabled = false;
+        this.reapplyOffsetBtn.textContent = 'Re-Apply Offset';
+      }
     });
 
     document.getElementById('btn-delete-export')?.addEventListener('click', async () => {
+      await deleteDraftData();
       await deleteLocalExportData();
+      this.mediaData = null;
       this.lastClip = null;
       this.lastPhotoDataUrl = null;
       this.updateLastClipThumbnail();
+      this.applySettingsToUI();
     });
 
-    // Background interruption protection
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        const stage = this.coordinator.snapshot.stage;
-        if (stage === 'recording_sound') {
-          void this.stopPass1Audio();
-        } else if (stage === 'recording_picture') {
-          void this.stopPass2Video(this.coordinator.snapshot.attemptId);
-        }
+      if (document.visibilityState === 'hidden' && this.isRecordingSinglePass) {
+        void this.stopSinglePass();
       }
     });
-  }
-
-  private isCurrentlyRecording(): boolean {
-    const s = this.coordinator.snapshot.stage;
-    return s === 'recording_sound' || s === 'recording_picture';
   }
 
   private async startCameraPreview(): Promise<void> {
@@ -291,8 +297,7 @@ class EchoSyncCameraApp {
         }
         const ctx = this.simCanvas.getContext('2d');
         if (ctx) {
-          const isPic = this.coordinator.snapshot.stage === 'recording_picture';
-          this.camera.renderSimulatedFrame(ctx, w, h, isPic);
+          this.camera.renderSimulatedFrame(ctx, w, h, false);
         }
       }
       requestAnimationFrame(draw);
@@ -314,15 +319,10 @@ class EchoSyncCameraApp {
     this.appEl.dataset.orientation = this.settings.orientation;
     this.appEl.dataset.mode = this.uiMode;
     this.gridEl.classList.toggle('is-hidden', !this.settings.showGrid);
-    this.macroBtn.setAttribute('aria-pressed', String(this.settings.showGrid));
 
-    // Sync hidden settings dialog UI
     const shiftSec = (this.settings.audioShiftMs / 1000).toFixed(2);
     this.audioShiftInput.value = String(this.settings.audioShiftMs);
     this.audioShiftValue.textContent = `${this.settings.audioShiftMs >= 0 ? '+' : ''}${shiftSec} s`;
-
-    this.togglePass2AudioBtn.setAttribute('aria-pressed', String(this.settings.pass2AudioPlayback));
-    this.valPass2Audio.textContent = this.settings.pass2AudioPlayback ? 'On' : 'Off';
     this.valOrientation.textContent = this.settings.orientation === 'portrait' ? '9:16' : '16:9';
 
     this.toggleGridBtn.setAttribute('aria-pressed', String(this.settings.showGrid));
@@ -331,7 +331,8 @@ class EchoSyncCameraApp {
     this.toggleDemoBtn.setAttribute('aria-pressed', String(this.settings.demoMode));
     this.valDemo.textContent = this.settings.demoMode ? 'On' : 'Off';
 
-    // Lens preview transform
+    this.reapplyOffsetBtn.disabled = !(this.mediaData?.pictureBlob && this.mediaData?.soundBlob);
+
     const zoom = getLensZoomMultiplier(this.settings.lens);
     const mirror = this.camera.currentFacingMode === 'user' ? -1 : 1;
     this.videoEl.style.transform = `scale(${mirror * zoom}, ${zoom})`;
@@ -374,27 +375,11 @@ class EchoSyncCameraApp {
       return;
     }
 
-    const snap = this.coordinator.snapshot;
-
-    if (snap.stage === 'recording_sound') {
-      await this.stopPass1Audio();
-      return;
+    if (this.isRecordingSinglePass) {
+      await this.stopSinglePass();
+    } else {
+      await this.startSinglePass();
     }
-
-    if (snap.stage === 'recording_picture') {
-      await this.stopPass2Video(snap.attemptId);
-      return;
-    }
-
-    // Zero-input seamless two-pass routing:
-    // If Pass 1 sound is already recorded, next shutter press immediately starts Pass 2 video!
-    if (snap.hasSoundTake && !snap.hasPictureTake && this.mediaData?.soundBlob) {
-      await this.startPass2Video();
-      return;
-    }
-
-    // Otherwise start a fresh Pass 1 audio recording
-    await this.startPass1Audio();
   }
 
   private captureStillPhoto(): void {
@@ -422,187 +407,112 @@ class EchoSyncCameraApp {
     }
   }
 
-  // --- PASS 1: AUDIO (visually indistinguishable from normal Video recording) ---
-  private async startPass1Audio(): Promise<void> {
+  // --- SINGLE-PASS RECORD -> SPLIT AUDIO FROM VISUALS -> OFFSET AUDIO ---
+  private async startSinglePass(): Promise<void> {
     const attemptId = this.coordinator.beginSoundPass(
       this.settings.orientation,
       this.settings.lens,
     );
+    this.isRecordingSinglePass = true;
     this.timerReadout.textContent = '00:00';
     this.setRecordingChrome(true);
 
-    await this.soundRecorder.start({
+    await this.camera.startSinglePassRecording({
+      orientation: this.settings.orientation,
+      lens: this.settings.lens,
       demoMode: this.settings.demoMode,
       onConfirmedStart: () => {
-        if (!this.coordinator.isCurrentAttempt(attemptId)) return;
+        if (!this.coordinator.isCurrentAttempt(attemptId) || !this.isRecordingSinglePass) {
+          return;
+        }
         const tick = () => {
-          if (!this.coordinator.isCurrentAttempt(attemptId)) return;
-          if (this.coordinator.snapshot.stage !== 'recording_sound') return;
+          if (!this.isRecordingSinglePass || !this.coordinator.isCurrentAttempt(attemptId)) {
+            return;
+          }
           this.timerReadout.textContent = formatTimeMMSS(
-            this.soundRecorder.getMediaElapsedMs(),
+            this.camera.getRecordingElapsedMs(),
           );
           this.timerRaf = requestAnimationFrame(tick);
         };
         this.timerRaf = requestAnimationFrame(tick);
       },
       onError: () => {
-        if (!this.coordinator.isCurrentAttempt(attemptId)) return;
+        this.isRecordingSinglePass = false;
         this.setIdleChrome();
         this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
       },
     });
   }
 
-  private async stopPass1Audio(): Promise<void> {
+  private async stopSinglePass(): Promise<void> {
+    if (!this.isRecordingSinglePass) return;
+    this.isRecordingSinglePass = false;
     const snap = this.coordinator.snapshot;
     const attemptId = snap.attemptId;
-    if (!this.coordinator.beginFinalizingSound(attemptId)) return;
-
     this.setIdleChrome();
 
     try {
-      const result = await this.soundRecorder.stop();
+      const result = await this.camera.stopSinglePassRecording();
       if (!this.coordinator.isCurrentAttempt(attemptId)) return;
 
       this.mediaData = {
         sessionId: snap.sessionId,
-        soundBlob: result.blob,
-        soundWaveform: result.waveform,
-      };
-      await persistMediaData(this.mediaData);
-      this.coordinator.completeSoundPass(attemptId, result.durationMs);
-      await persistActiveManifest(this.coordinator.snapshot);
-    } catch {
-      this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
-    }
-  }
-
-  // --- PASS 2: PICTURE (zero inputs, auto-shifts audio on compose) ---
-  private async startPass2Video(): Promise<void> {
-    const snap = this.coordinator.snapshot;
-    const attemptId = this.coordinator.enterPictureCountdown();
-    this.coordinator.beginPictureRecording(attemptId);
-
-    const plan = computeAutoSyncPlan(
-      snap.soundDurationMs,
-      snap.soundDurationMs + Math.max(0, this.settings.audioShiftMs),
-      this.settings.audioShiftMs,
-    );
-    const autoStopMs = Math.max(
-      snap.soundDurationMs + Math.max(0, this.settings.audioShiftMs),
-      plan.outputDurationMs,
-    );
-
-    this.timerReadout.textContent = '00:00';
-    this.setRecordingChrome(true);
-
-    // Optional silent/earpiece playback of Pass 1 audio during Pass 2 if enabled in 6-dot menu
-    if (this.settings.pass2AudioPlayback && this.mediaData?.soundBlob) {
-      this.pass2AudioUrl = URL.createObjectURL(this.mediaData.soundBlob);
-      this.pass2AudioEl = new Audio(this.pass2AudioUrl);
-      this.pass2AudioEl.volume = 0.85;
-    }
-
-    await this.camera.startPictureRecording({
-      orientation: this.settings.orientation,
-      lens: this.settings.lens,
-      onConfirmedStart: () => {
-        if (!this.coordinator.isCurrentAttempt(attemptId)) return;
-        void this.pass2AudioEl?.play().catch(() => {});
-
-        const tick = () => {
-          if (!this.coordinator.isCurrentAttempt(attemptId)) return;
-          if (this.coordinator.snapshot.stage !== 'recording_picture') return;
-          const elapsed = this.camera.getRecordingElapsedMs();
-          this.timerReadout.textContent = formatTimeMMSS(elapsed);
-
-          if (elapsed >= autoStopMs) {
-            void this.stopPass2Video(attemptId);
-            return;
-          }
-          this.timerRaf = requestAnimationFrame(tick);
-        };
-        this.timerRaf = requestAnimationFrame(tick);
-      },
-      onError: () => {
-        this.stopPass2AudioPlayback();
-        this.setIdleChrome();
-        this.coordinator.cancelPictureToMarks(attemptId);
-      },
-    });
-  }
-
-  private stopPass2AudioPlayback(): void {
-    if (this.pass2AudioEl) {
-      this.pass2AudioEl.pause();
-      this.pass2AudioEl = null;
-    }
-    if (this.pass2AudioUrl) {
-      URL.revokeObjectURL(this.pass2AudioUrl);
-      this.pass2AudioUrl = null;
-    }
-  }
-
-  private async stopPass2Video(attemptId: number): Promise<void> {
-    if (!this.coordinator.beginFinalizingPicture(attemptId)) return;
-
-    this.stopPass2AudioPlayback();
-    this.setIdleChrome();
-
-    try {
-      const picResult = await this.camera.stopPictureRecording();
-      if (!this.coordinator.isCurrentAttempt(attemptId)) return;
-
-      const snap = this.coordinator.snapshot;
-      this.mediaData = {
-        ...(this.mediaData ?? { sessionId: snap.sessionId }),
-        pictureBlob: picResult.blob,
-        thumbnailDataUrl: picResult.thumbnailDataUrl,
+        pictureBlob: result.videoBlob,
+        soundBlob: result.audioBlob,
+        thumbnailDataUrl: result.thumbnailDataUrl,
       };
       this.lastPhotoDataUrl = null;
       this.updateLastClipThumbnail();
       await persistMediaData(this.mediaData);
 
-      this.coordinator.completePicturePass(attemptId, picResult.durationMs);
+      // Update manifest duration for potential Re-Apply Offset
+      this.coordinator.beginFinalizingSound(attemptId);
+      this.coordinator.completeSoundPass(attemptId, result.durationMs);
+      await persistActiveManifest(this.coordinator.snapshot);
 
-      // Silently compose in background so the camera never reveals processing chrome
+      // Silently split audio from visuals, offset audio, and render composite MP4
       this.isComposing = true;
-      this.composePromise = this.composeSilently(attemptId);
+      this.composePromise = this.composeFromSinglePass(
+        attemptId,
+        result.videoBlob,
+        result.audioBlob,
+        result.durationMs,
+      );
     } catch {
       this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
     }
   }
 
-  private async composeSilently(attemptId: number): Promise<void> {
+  private async composeFromSinglePass(
+    attemptId: number,
+    videoBlob: Blob,
+    audioBlob: Blob,
+    durationMs: number,
+  ): Promise<void> {
     try {
-      const snap = this.coordinator.snapshot;
-      const soundBlob = this.mediaData?.soundBlob;
-      const pictureBlob = this.mediaData?.pictureBlob;
-      if (!soundBlob || !pictureBlob) return;
-
       const composed = await composeEchoSyncClip({
-        soundBlob,
-        pictureBlob,
-        soundDurationMs: snap.soundDurationMs,
-        pictureDurationMs: snap.pictureDurationMs,
+        pictureBlob: videoBlob,
+        soundBlob: audioBlob,
+        soundDurationMs: durationMs,
+        pictureDurationMs: durationMs,
         audioShiftMs: this.settings.audioShiftMs,
-        orientation: snap.orientation,
+        orientation: this.settings.orientation,
       });
 
       if (!this.coordinator.isCurrentAttempt(attemptId)) return;
 
       this.mediaData = {
-        ...(this.mediaData ?? { sessionId: snap.sessionId }),
+        ...(this.mediaData ?? { sessionId: this.coordinator.snapshot.sessionId }),
         exportBlob: composed.blob,
       };
       await persistMediaData(this.mediaData);
 
       this.lastClip = {
-        sessionId: snap.sessionId,
+        sessionId: this.coordinator.snapshot.sessionId,
         fileName: composed.fileName,
         mimeType: composed.mimeType,
         durationMs: composed.durationMs,
-        orientation: snap.orientation,
+        orientation: this.settings.orientation,
         blob: composed.blob,
         thumbnailDataUrl: this.mediaData.thumbnailDataUrl ?? null,
         savedToDevice: false,
@@ -610,26 +520,34 @@ class EchoSyncCameraApp {
       };
       await persistLastClip(this.lastClip);
       this.updateLastClipThumbnail();
-
-      this.coordinator.completeRendering(attemptId, composed.mimeType, composed.fileName);
-      // Reset coordinator silently to idle so camera stays ready for any next trick,
-      // while lastClip stays ready in the circular Photos thumbnail!
-      this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
-      await persistActiveManifest(this.coordinator.snapshot);
+      this.applySettingsToUI();
     } catch {
-      // Keep dual-track fallback accessible via lastClip/mediaData
+      // Fallback dual-track preview remains playable via mediaData
     } finally {
       this.isComposing = false;
     }
   }
 
   private async openViewer(): Promise<void> {
-    if (this.isComposing && this.composePromise) {
-      await this.composePromise;
-    }
-
     if (this.lastPhotoDataUrl) {
       this.reviewView.loadPhoto(this.lastPhotoDataUrl);
+      this.reviewView.show();
+      return;
+    }
+
+    if (this.isComposing && this.mediaData?.pictureBlob && this.mediaData?.soundBlob) {
+      const snap = this.coordinator.snapshot;
+      const dur = snap.soundDurationMs || 4000;
+      const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
+      this.reviewView.loadSources({
+        manifest: {
+          ...snap,
+          soundDurationMs: plan.outputDurationMs,
+        },
+        pictureBlob: this.mediaData.pictureBlob,
+        soundBlob: this.mediaData.soundBlob,
+        audioShiftMs: plan.audioDelayMs,
+      });
       this.reviewView.show();
       return;
     }
@@ -653,11 +571,8 @@ class EchoSyncCameraApp {
 
     if (this.mediaData?.pictureBlob && this.mediaData?.soundBlob) {
       const snap = this.coordinator.snapshot;
-      const plan = computeAutoSyncPlan(
-        snap.soundDurationMs,
-        snap.pictureDurationMs,
-        this.settings.audioShiftMs,
-      );
+      const dur = snap.soundDurationMs || 4000;
+      const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
       this.reviewView.loadSources({
         manifest: {
           ...snap,
@@ -672,6 +587,9 @@ class EchoSyncCameraApp {
   }
 
   private async handleSaveClip(): Promise<void> {
+    if (this.isComposing && this.composePromise) {
+      await this.composePromise;
+    }
     if (this.lastPhotoDataUrl) {
       const a = document.createElement('a');
       a.href = this.lastPhotoDataUrl;
@@ -706,6 +624,9 @@ class EchoSyncCameraApp {
   }
 
   private async handleShareClip(): Promise<void> {
+    if (this.isComposing && this.composePromise) {
+      await this.composePromise;
+    }
     const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
     if (!blob) return;
 
