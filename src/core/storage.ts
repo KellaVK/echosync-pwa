@@ -1,9 +1,10 @@
 import type { MediaStoreData, SessionManifest, SessionSettings } from './types';
 
 const DB_NAME = 'echosync-pwa-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MANIFEST = 'manifest';
 const STORE_MEDIA = 'media';
+const STORE_GALLERY = 'gallery';
 const SETTINGS_KEY = 'echosync-settings-v2';
 
 export const DEFAULT_SETTINGS: SessionSettings = {
@@ -36,7 +37,7 @@ export function saveSettings(settings: SessionSettings): void {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
-    // Ignore storage quota errors on private browsing
+    // Ignore storage quota errors
   }
 }
 
@@ -50,6 +51,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_MEDIA)) {
         db.createObjectStore(STORE_MEDIA);
+      }
+      if (!db.objectStoreNames.contains(STORE_GALLERY)) {
+        db.createObjectStore(STORE_GALLERY, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -71,11 +75,12 @@ async function idbGet<T>(store: string, key: string): Promise<T | null> {
   }
 }
 
-async function idbPut<T>(store: string, key: string, value: T): Promise<void> {
+async function idbPut<T>(store: string, key: string | null, value: T): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(store, 'readwrite');
-    const req = tx.objectStore(store).put(value, key);
+    const os = tx.objectStore(store);
+    const req = key !== null ? os.put(value, key) : os.put(value);
     req.onsuccess = () => resolve();
     req.onerror = () => reject(req.error);
   });
@@ -107,24 +112,60 @@ export async function loadMediaData(): Promise<MediaStoreData | null> {
   return idbGet<MediaStoreData>(STORE_MEDIA, 'active');
 }
 
-export interface LastClipRecord {
-  sessionId: string;
+export interface GalleryItem {
+  id: string;
+  kind: 'video' | 'photo';
   fileName: string;
   mimeType: string;
   durationMs: number;
   orientation: 'portrait' | 'landscape';
   blob: Blob;
   thumbnailDataUrl: string | null;
+  favorite: boolean;
   savedToDevice: boolean;
   createdAt: number;
 }
 
-export async function persistLastClip(record: LastClipRecord): Promise<void> {
-  await idbPut(STORE_MEDIA, 'lastClip', record);
+export type LastClipRecord = GalleryItem;
+
+export async function saveGalleryItem(item: GalleryItem): Promise<void> {
+  await idbPut(STORE_GALLERY, null, item);
+  // Keep latest 20 items to prevent unbounded storage growth
+  const all = await loadGalleryItems();
+  if (all.length > 20) {
+    const excess = all.slice(0, all.length - 20);
+    for (const old of excess) {
+      await idbDelete(STORE_GALLERY, old.id);
+    }
+  }
 }
 
-export async function loadLastClip(): Promise<LastClipRecord | null> {
-  return idbGet<LastClipRecord>(STORE_MEDIA, 'lastClip');
+export async function loadGalleryItems(): Promise<GalleryItem[]> {
+  try {
+    const db = await openDb();
+    const items = await new Promise<GalleryItem[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_GALLERY, 'readonly');
+      const req = tx.objectStore(STORE_GALLERY).getAll();
+      req.onsuccess = () => resolve((req.result as GalleryItem[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    return items.sort((a, b) => a.createdAt - b.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteGalleryItem(id: string): Promise<void> {
+  await idbDelete(STORE_GALLERY, id);
+}
+
+export async function persistLastClip(record: GalleryItem): Promise<void> {
+  await saveGalleryItem(record);
+}
+
+export async function loadLastClip(): Promise<GalleryItem | null> {
+  const items = await loadGalleryItems();
+  return items.at(-1) ?? null;
 }
 
 export async function deleteDraftData(): Promise<void> {
@@ -135,20 +176,11 @@ export async function deleteDraftData(): Promise<void> {
 }
 
 export async function deleteLocalExportData(): Promise<void> {
-  await idbDelete(STORE_MEDIA, 'lastClip');
+  const items = await loadGalleryItems();
+  await Promise.all(items.map((item) => idbDelete(STORE_GALLERY, item.id)));
   const activeMedia = await loadMediaData();
   if (activeMedia?.exportBlob) {
     const { exportBlob: _removed, ...rest } = activeMedia;
     await persistMediaData(rest);
   }
-}
-
-export async function discardRawTakesKeepExport(): Promise<void> {
-  const activeMedia = await loadMediaData();
-  if (!activeMedia) return;
-  await persistMediaData({
-    sessionId: activeMedia.sessionId,
-    exportBlob: activeMedia.exportBlob,
-    thumbnailDataUrl: activeMedia.thumbnailDataUrl,
-  });
 }

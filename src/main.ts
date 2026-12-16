@@ -1,15 +1,16 @@
 import { SessionCoordinator } from './core/stateMachine';
 import {
   deleteDraftData,
+  deleteGalleryItem,
   deleteLocalExportData,
-  loadLastClip,
+  loadGalleryItems,
   loadMediaData,
   loadSettings,
   persistActiveManifest,
-  persistLastClip,
   persistMediaData,
+  saveGalleryItem,
   saveSettings,
-  type LastClipRecord,
+  type GalleryItem,
 } from './core/storage';
 import { computeAutoSyncPlan, formatTimeMMSS } from './core/timing';
 import type {
@@ -27,8 +28,8 @@ class EchoSyncCameraApp {
   private coordinator = new SessionCoordinator();
   private settings: SessionSettings = loadSettings();
   private mediaData: MediaStoreData | null = null;
-  private lastClip: LastClipRecord | null = null;
-  private lastPhotoDataUrl: string | null = null;
+  private gallery: GalleryItem[] = [];
+  private selectedItem: GalleryItem | null = null;
 
   private appEl = document.getElementById('app') as HTMLElement;
   private videoEl = document.getElementById('camera-video') as HTMLVideoElement;
@@ -86,13 +87,39 @@ class EchoSyncCameraApp {
 
     this.reviewView = new ReviewView({
       onBackToCamera: () => {
-        // Keep camera clean and ready
+        this.updateLastClipThumbnail();
       },
       onSaveClip: async () => {
-        await this.handleSaveClip();
+        await this.handleSaveOrShareActive();
       },
-      onShareClip: async () => {
-        await this.handleShareClip();
+      onDownloadClip: async () => {
+        await this.handleDirectDownloadActive();
+      },
+      onSelectGalleryItem: (item) => {
+        this.selectedItem = item;
+        this.reviewView.renderFilmstrip(this.gallery, item.id);
+        this.reviewView.loadGalleryItem(item);
+      },
+      onToggleFavorite: async (item) => {
+        const updated: GalleryItem = { ...item, favorite: !item.favorite };
+        await saveGalleryItem(updated);
+        this.gallery = await loadGalleryItems();
+        this.selectedItem = updated;
+        this.reviewView.renderFilmstrip(this.gallery, updated.id);
+        this.reviewView.loadGalleryItem(updated);
+      },
+      onDeleteItem: async (item) => {
+        await deleteGalleryItem(item.id);
+        this.gallery = await loadGalleryItems();
+        this.updateLastClipThumbnail();
+        const next = this.gallery.at(-1) ?? null;
+        this.selectedItem = next;
+        if (!next) {
+          this.reviewView.hide();
+          return;
+        }
+        this.reviewView.renderFilmstrip(this.gallery, next.id);
+        this.reviewView.loadGalleryItem(next);
       },
     });
   }
@@ -102,13 +129,14 @@ class EchoSyncCameraApp {
     this.bindUIEvents();
     this.applySettingsToUI();
 
-    const [savedMedia, lastClip] = await Promise.all([
+    const [savedMedia, items] = await Promise.all([
       loadMediaData(),
-      loadLastClip(),
+      loadGalleryItems(),
     ]);
 
     this.mediaData = savedMedia;
-    this.lastClip = lastClip;
+    this.gallery = items;
+    this.selectedItem = items.at(-1) ?? null;
     this.updateLastClipThumbnail();
     this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
 
@@ -143,13 +171,11 @@ class EchoSyncCameraApp {
       this.liveBadgeBtn.setAttribute('aria-pressed', String(next));
     });
 
-    // Macro button acts identically to Apple Camera's harmless toggle
     this.macroBtn.addEventListener('click', () => {
       const next = this.macroBtn.getAttribute('aria-pressed') !== 'true';
       this.macroBtn.setAttribute('aria-pressed', String(next));
     });
 
-    // 6-dot styles button acts identically to Apple Camera's visual style toggle (never opens settings)
     this.stylesGridBtn.addEventListener('click', () => {
       const next = this.stylesGridBtn.getAttribute('aria-pressed') !== 'true';
       this.stylesGridBtn.setAttribute('aria-pressed', String(next));
@@ -219,7 +245,7 @@ class EchoSyncCameraApp {
       void this.openViewer();
     });
 
-    // Secret Settings Controls (inside triple-tap Live Photo dialog)
+    // Secret Settings Controls
     this.audioShiftInput.addEventListener('input', () => {
       this.settings.audioShiftMs = Number(this.audioShiftInput.value);
       saveSettings(this.settings);
@@ -258,7 +284,7 @@ class EchoSyncCameraApp {
       const audioBlob = this.mediaData?.soundBlob;
       if (!videoBlob || !audioBlob) return;
       const snap = this.coordinator.snapshot;
-      const dur = snap.pictureDurationMs || this.lastClip?.durationMs || 4000;
+      const dur = snap.pictureDurationMs || this.selectedItem?.durationMs || 4000;
       this.reapplyOffsetBtn.disabled = true;
       this.reapplyOffsetBtn.textContent = 'Applying…';
       try {
@@ -273,8 +299,8 @@ class EchoSyncCameraApp {
       await deleteDraftData();
       await deleteLocalExportData();
       this.mediaData = null;
-      this.lastClip = null;
-      this.lastPhotoDataUrl = null;
+      this.gallery = [];
+      this.selectedItem = null;
       this.updateLastClipThumbnail();
       this.applySettingsToUI();
     });
@@ -381,7 +407,7 @@ class EchoSyncCameraApp {
 
   private async handleShutterPress(): Promise<void> {
     if (this.uiMode === 'photo' || this.uiMode === 'portrait') {
-      this.captureStillPhoto();
+      await this.captureStillPhoto();
       return;
     }
 
@@ -392,7 +418,7 @@ class EchoSyncCameraApp {
     }
   }
 
-  private captureStillPhoto(): void {
+  private async captureStillPhoto(): Promise<void> {
     this.photoFlashVeil.classList.add('is-flashing');
     setTimeout(() => this.photoFlashVeil.classList.remove('is-flashing'), 140);
 
@@ -408,10 +434,30 @@ class EchoSyncCameraApp {
       } else {
         ctx.drawImage(this.videoEl, 0, 0, canvas.width, canvas.height);
       }
-      this.lastPhotoDataUrl = canvas.toDataURL('image/jpeg', 0.9);
-      this.thumbImg.src = this.lastPhotoDataUrl;
-      this.thumbImg.classList.remove('is-hidden');
-      this.thumbEmpty.classList.add('is-hidden');
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', 0.9),
+      );
+      if (!blob) return;
+
+      const item: GalleryItem = {
+        id: `photo-${Date.now()}`,
+        kind: 'photo',
+        fileName: `IMG_${Math.floor(1000 + Math.random() * 9000)}.jpg`,
+        mimeType: 'image/jpeg',
+        durationMs: 0,
+        orientation: this.settings.orientation,
+        blob,
+        thumbnailDataUrl: dataUrl,
+        favorite: false,
+        savedToDevice: false,
+        createdAt: Date.now(),
+      };
+      await saveGalleryItem(item);
+      this.gallery = await loadGalleryItems();
+      this.selectedItem = item;
+      this.updateLastClipThumbnail();
     } catch {
       // Ignore snapshot error
     }
@@ -471,16 +517,13 @@ class EchoSyncCameraApp {
         soundBlob: result.audioBlob,
         thumbnailDataUrl: result.thumbnailDataUrl,
       };
-      this.lastPhotoDataUrl = null;
-      this.updateLastClipThumbnail();
+      this.updateLastClipThumbnail(result.thumbnailDataUrl);
       await persistMediaData(this.mediaData);
 
-      // Update manifest duration for potential Re-Apply Offset
       this.coordinator.beginFinalizingSound(attemptId);
       this.coordinator.completeSoundPass(attemptId, result.durationMs);
       await persistActiveManifest(this.coordinator.snapshot);
 
-      // Silently split audio from visuals, offset audio, and render composite MP4
       this.isComposing = true;
       this.composePromise = this.composeFromSinglePass(
         attemptId,
@@ -522,36 +565,33 @@ class EchoSyncCameraApp {
       };
       await persistMediaData(this.mediaData);
 
-      this.lastClip = {
-        sessionId: this.coordinator.snapshot.sessionId,
+      const newItem: GalleryItem = {
+        id: `vid-${Date.now()}`,
+        kind: 'video',
         fileName: composed.fileName,
         mimeType: composed.mimeType,
         durationMs: composed.durationMs,
         orientation: this.settings.orientation,
         blob: composed.blob,
         thumbnailDataUrl: this.mediaData.thumbnailDataUrl ?? null,
+        favorite: false,
         savedToDevice: false,
         createdAt: Date.now(),
       };
-      await persistLastClip(this.lastClip);
+      await saveGalleryItem(newItem);
+      this.gallery = await loadGalleryItems();
+      this.selectedItem = newItem;
       this.updateLastClipThumbnail();
       this.applySettingsToUI();
 
       if (this.reviewView.isOpen()) {
         this.reviewView.setRenderProgress(false);
-        this.reviewView.loadSources({
-          manifest: {
-            ...this.coordinator.snapshot,
-            soundDurationMs: composed.durationMs,
-            exportFileName: composed.fileName,
-            exportMimeType: composed.mimeType,
-          },
-          exportBlob: composed.blob,
-        });
+        this.reviewView.renderFilmstrip(this.gallery, newItem.id);
+        this.reviewView.loadGalleryItem(newItem);
       }
 
       if (this.settings.autoSaveClip) {
-        await this.triggerDirectDownload(composed.blob, composed.fileName);
+        await this.triggerDirectDownload(newItem);
       }
     } catch {
       if (this.reviewView.isOpen()) {
@@ -563,16 +603,11 @@ class EchoSyncCameraApp {
   }
 
   private async openViewer(): Promise<void> {
-    if (this.lastPhotoDataUrl) {
-      this.reviewView.loadPhoto(this.lastPhotoDataUrl);
-      this.reviewView.show();
-      return;
-    }
-
     if (this.isComposing && this.mediaData?.pictureBlob && this.mediaData?.soundBlob) {
       const snap = this.coordinator.snapshot;
       const dur = snap.soundDurationMs || 4000;
       const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
+      this.reviewView.renderFilmstrip(this.gallery, null);
       this.reviewView.loadSources({
         manifest: {
           ...snap,
@@ -582,23 +617,17 @@ class EchoSyncCameraApp {
         soundBlob: this.mediaData.soundBlob,
         audioShiftMs: plan.audioDelayMs,
       });
+      this.reviewView.setRenderProgress(true, 0.25, 'Preparing video…');
       this.reviewView.show();
       return;
     }
 
-    const clip = this.lastClip ?? (await loadLastClip());
-    if (clip) {
-      this.lastClip = clip;
-      this.reviewView.loadSources({
-        manifest: {
-          ...this.coordinator.snapshot,
-          soundDurationMs: clip.durationMs,
-          exportFileName: clip.fileName,
-          exportMimeType: clip.mimeType,
-          saveStatus: clip.savedToDevice ? 'saved' : 'none',
-        },
-        exportBlob: clip.blob,
-      });
+    this.gallery = await loadGalleryItems();
+    const target = this.selectedItem ?? this.gallery.at(-1) ?? null;
+    if (target) {
+      this.selectedItem = target;
+      this.reviewView.renderFilmstrip(this.gallery, target.id);
+      this.reviewView.loadGalleryItem(target);
       this.reviewView.show();
       return;
     }
@@ -607,6 +636,7 @@ class EchoSyncCameraApp {
       const snap = this.coordinator.snapshot;
       const dur = snap.soundDurationMs || 4000;
       const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
+      this.reviewView.renderFilmstrip(this.gallery, null);
       this.reviewView.loadSources({
         manifest: {
           ...snap,
@@ -620,63 +650,55 @@ class EchoSyncCameraApp {
     }
   }
 
-  private async triggerDirectDownload(blob: Blob, fileName: string): Promise<void> {
-    const url = URL.createObjectURL(blob);
+  private async triggerDirectDownload(item: GalleryItem): Promise<void> {
+    const url = URL.createObjectURL(item.blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = fileName;
+    a.download = item.fileName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
 
-    if (this.lastClip) {
-      this.lastClip.savedToDevice = true;
-      await persistLastClip(this.lastClip);
-    }
+    const updated: GalleryItem = { ...item, savedToDevice: true };
+    await saveGalleryItem(updated);
+    this.gallery = await loadGalleryItems();
+    this.selectedItem = updated;
+
     this.reviewView.updateReceipt({
       ...this.coordinator.snapshot,
       saveStatus: 'saved',
     });
   }
 
-  private async handleSaveClip(): Promise<void> {
+  private async handleSaveOrShareActive(): Promise<void> {
+    // Wait only if background MP4 composition is still finishing
     if (this.isComposing && this.composePromise) {
       this.reviewView.setRenderProgress(true, 0.5, 'Finalizing MP4…');
       await this.composePromise;
       this.reviewView.setRenderProgress(false);
     }
-    if (this.lastPhotoDataUrl) {
-      const a = document.createElement('a');
-      a.href = this.lastPhotoDataUrl;
-      a.download = `IMG_${Math.floor(1000 + Math.random() * 9000)}.jpg`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return;
-    }
 
-    const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
-    if (!blob) return;
+    const item = this.selectedItem ?? this.gallery.at(-1);
+    if (!item) return;
 
-    const fileName = this.lastClip?.fileName ?? `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`;
     const isCoarseTouch =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(pointer: coarse)').matches;
-    const file = new File([blob], fileName, { type: blob.type || 'video/mp4' });
+    const file = new File([item.blob], item.fileName, { type: item.mimeType });
 
-    // On iOS/mobile touch devices, native Share Sheet offers 1-tap "Save Video" directly to Photos
+    // On iOS/mobile touch devices, native Share Sheet lets 1-tap "Save Video" into Photos
     if (
       isCoarseTouch &&
       typeof navigator.share === 'function' &&
       (!navigator.canShare || navigator.canShare({ files: [file] }))
     ) {
       try {
-        await navigator.share({ files: [file], title: fileName });
-        if (this.lastClip) {
-          this.lastClip.savedToDevice = true;
-          await persistLastClip(this.lastClip);
-        }
+        await navigator.share({ files: [file], title: item.fileName });
+        const updated: GalleryItem = { ...item, savedToDevice: true };
+        await saveGalleryItem(updated);
+        this.gallery = await loadGalleryItems();
+        this.selectedItem = updated;
         this.reviewView.updateReceipt({
           ...this.coordinator.snapshot,
           saveStatus: 'saved',
@@ -687,27 +709,25 @@ class EchoSyncCameraApp {
       }
     }
 
-    await this.triggerDirectDownload(blob, fileName);
+    await this.triggerDirectDownload(item);
   }
 
-  private async handleShareClip(): Promise<void> {
+  private async handleDirectDownloadActive(): Promise<void> {
     if (this.isComposing && this.composePromise) {
       this.reviewView.setRenderProgress(true, 0.5, 'Finalizing MP4…');
       await this.composePromise;
       this.reviewView.setRenderProgress(false);
     }
-    const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
-    if (!blob) return;
-
-    const fileName = this.lastClip?.fileName ?? `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`;
-    await this.triggerDirectDownload(blob, fileName);
+    const item = this.selectedItem ?? this.gallery.at(-1);
+    if (!item) return;
+    await this.triggerDirectDownload(item);
   }
 
-  private updateLastClipThumbnail(): void {
+  private updateLastClipThumbnail(overrideUrl?: string): void {
     const src =
-      this.lastPhotoDataUrl ||
-      this.mediaData?.thumbnailDataUrl ||
-      this.lastClip?.thumbnailDataUrl;
+      overrideUrl ||
+      this.gallery.at(-1)?.thumbnailDataUrl ||
+      this.mediaData?.thumbnailDataUrl;
     if (src) {
       this.thumbImg.src = src;
       this.thumbImg.classList.remove('is-hidden');

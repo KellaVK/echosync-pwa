@@ -257,41 +257,93 @@
         </div>
       </footer>
 
-      <!-- Photos Viewer Overlay (opened from bottom-left thumbnail) -->
+      <!-- Apple Photos Viewer Overlay (opened from bottom-left thumbnail) -->
       <section
         id="review-screen"
-        class="overlay-screen is-hidden"
-        aria-label="Clip viewer"
+        class="overlay-screen photos-shell is-hidden"
+        aria-label="Photos viewer"
       >
-        <header id="review-header" class="sheet-header">
-          <button id="btn-review-done" type="button" class="sheet-text-btn">
-            Camera
+        <header id="review-header" class="photos-topbar">
+          <button
+            id="btn-review-done"
+            type="button"
+            class="photos-glass-circle"
+            aria-label="Back to Camera"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path
+                d="M15 5l-7 7 7 7"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
           </button>
-          <h1 class="sheet-title">Video</h1>
-          <button id="btn-audience-view" type="button" class="sheet-text-btn accent-yellow">
-            Full Screen
+
+          <div class="photos-date-pill">
+            <span id="photos-date-title" class="photos-date-day">Today</span>
+            <span id="photos-date-time" class="photos-date-sub">8:13 PM</span>
+          </div>
+
+          <button
+            id="btn-photos-more"
+            type="button"
+            class="photos-glass-circle"
+            aria-label="Download file"
+            title="Download file"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <circle cx="6" cy="12" r="1.7" fill="currentColor" />
+              <circle cx="12" cy="12" r="1.7" fill="currentColor" />
+              <circle cx="18" cy="12" r="1.7" fill="currentColor" />
+            </svg>
           </button>
         </header>
+
+        <div class="photos-subbar">
+          <button id="btn-photos-badge" type="button" class="photos-mini-badge" aria-label="Toggle playback">
+            <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+              <rect x="4" y="5" width="16" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.8" />
+              <path d="M10 9.5l5 2.5-5 2.5v-5z" fill="currentColor" />
+            </svg>
+            <span id="photos-badge-text">00:00</span>
+            <span aria-hidden="true">›</span>
+          </button>
+        </div>
 
         <div class="review-player-wrap">
           <video id="review-video" class="review-video" playsinline></video>
           <img id="review-photo" class="review-video is-hidden" alt="Captured photo" />
           <audio id="review-audio" class="is-hidden"></audio>
 
+          <!-- Clean Metadata Sheet (toggled by Info button) -->
+          <div id="photos-info-card" class="photos-info-card is-hidden" role="region" aria-label="Clip details">
+            <div class="info-row">
+              <span id="info-filename" class="info-title">IMG_1024.mp4</span>
+              <span id="info-specs" class="info-sub">720 × 1280 · 30 fps · H.264</span>
+            </div>
+            <button id="btn-info-download" type="button" class="info-dl-btn">
+              Download File
+            </button>
+          </div>
+
           <button
             id="btn-exit-audience"
             type="button"
             class="audience-exit-pill is-hidden"
-            aria-label="Exit full screen"
+            aria-label="Show controls"
           >
             Done
           </button>
         </div>
 
-        <div id="review-controls" class="review-controls">
-          <div id="review-scrub-row" class="review-scrub-row">
-            <button id="btn-review-play" type="button" class="editor-play-btn" aria-label="Play or pause">
-              <svg id="review-play-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+        <div id="review-controls" class="photos-bottom-bar">
+          <!-- Video Scrubber Row (sleek iOS Photos scrub line, hidden for photos) -->
+          <div id="review-scrub-row" class="photos-scrub-row">
+            <button id="btn-review-play" type="button" class="photos-play-mini" aria-label="Play or pause">
+              <svg id="review-play-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
                 <path d="M7 5l12 7-12 7V5z" fill="currentColor" />
               </svg>
             </button>
@@ -299,19 +351,121 @@
               <div class="review-scrub-bg"></div>
               <div id="review-scrub-fill" class="review-scrub-fill"></div>
             </div>
-            <span id="review-time" class="editor-time">00:00 / 00:00</span>
+            <span id="review-time" class="photos-scrub-time">00:00</span>
           </div>
 
-          <div class="review-actions-grid">
-            <button id="btn-save-clip" type="button" class="review-btn primary">
-              Save Video
-            </button>
-            <button id="btn-share-clip" type="button" class="review-btn secondary">
-              Download / Share
-            </button>
-          </div>
+          <!-- Filmstrip Thumbnail Strip (identical to iOS Photos) -->
+          <div id="photos-filmstrip" class="photos-filmstrip" role="listbox" aria-label="Saved media strip"></div>
 
+          <!-- Status Receipt (only visible while encoding or after explicit save) -->
           <div id="save-receipt" class="save-receipt is-hidden" role="status"></div>
+
+          <!-- Bottom Floating Glass Toolbar: Share · [Heart | Info | Sliders] · Trash -->
+          <div class="photos-toolbar">
+            <button
+              id="btn-save-clip"
+              type="button"
+              class="photos-glass-circle lg"
+              aria-label="Save or share video"
+              title="Save / Share"
+            >
+              <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+                <path
+                  d="M12 3v12m0-12l-4 4m4-4l4 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.9"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M5 12v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.9"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+
+            <div class="photos-center-pill" role="group" aria-label="Photo actions">
+              <button
+                id="btn-photos-heart"
+                type="button"
+                class="photos-pill-icon"
+                aria-label="Favorite"
+                aria-pressed="false"
+              >
+                <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+                  <path
+                    d="M12 20.4l-1.35-1.23C5.4 14.4 2 11.3 2 7.5 2 4.42 4.42 2 7.5 2c1.74 0 3.41.81 4.5 2.09C13.09 2.81 14.76 2 16.5 2 19.58 2 22 4.42 22 7.5c0 3.8-3.4 6.9-8.65 11.68L12 20.4z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.85"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+
+              <button
+                id="btn-photos-info"
+                type="button"
+                class="photos-pill-icon"
+                aria-label="Clip info"
+                aria-pressed="false"
+              >
+                <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8" />
+                  <circle cx="12" cy="8.2" r="1.1" fill="currentColor" />
+                  <path d="M12 11.5v5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                </svg>
+              </button>
+
+              <button
+                id="btn-audience-view"
+                type="button"
+                class="photos-pill-icon"
+                aria-label="Full screen view"
+              >
+                <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+                  <path
+                    d="M4 7h16M4 12h16M4 17h16"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                  />
+                  <circle cx="9" cy="7" r="2" fill="#1c1c1e" stroke="currentColor" stroke-width="1.8" />
+                  <circle cx="15" cy="12" r="2" fill="#1c1c1e" stroke="currentColor" stroke-width="1.8" />
+                  <circle cx="10" cy="17" r="2" fill="#1c1c1e" stroke="currentColor" stroke-width="1.8" />
+                </svg>
+              </button>
+            </div>
+
+            <button
+              id="btn-photos-trash"
+              type="button"
+              class="photos-glass-circle lg"
+              aria-label="Delete item"
+              title="Delete"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <path
+                  d="M4 7h16M9 7V4.8c0-.44.36-.8.8-.8h4.4c.44 0 .8.36.8.8V7M6.5 7l1 12.2a1.5 1.5 0 0 0 1.5 1.3h6a1.5 1.5 0 0 0 1.5-1.3L17.5 7"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M10 11v5.5M14 11v5.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
       </section>
 

@@ -1,19 +1,48 @@
+import type { GalleryItem } from '../core/storage';
 import { formatTimeMMSS } from '../core/timing';
 import type { SessionManifest } from '../core/types';
 
 export interface ReviewCallbacks {
   onBackToCamera: () => void;
   onSaveClip: () => Promise<void>;
-  onShareClip: () => Promise<void>;
+  onDownloadClip: () => Promise<void>;
+  onSelectGalleryItem: (item: GalleryItem) => void;
+  onToggleFavorite: (item: GalleryItem) => Promise<void>;
+  onDeleteItem: (item: GalleryItem) => Promise<void>;
+}
+
+function formatPhotoDateParts(timestamp: number): { day: string; time: string } {
+  const date = new Date(timestamp);
+  const now = new Date();
+  const isToday =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  const day = isToday
+    ? 'Today'
+    : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const time = date.toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  return { day, time };
 }
 
 export class ReviewView {
   private screen = document.getElementById('review-screen') as HTMLElement;
   private header = document.getElementById('review-header') as HTMLElement;
+  private subbar = document.querySelector('.photos-subbar') as HTMLElement;
   private controls = document.getElementById('review-controls') as HTMLElement;
   private exitAudienceBtn = document.getElementById('btn-exit-audience') as HTMLButtonElement;
   private audienceBtn = document.getElementById('btn-audience-view') as HTMLButtonElement;
   private doneBtn = document.getElementById('btn-review-done') as HTMLButtonElement;
+
+  private dateTitleEl = document.getElementById('photos-date-title') as HTMLElement;
+  private dateTimeEl = document.getElementById('photos-date-time') as HTMLElement;
+  private badgeBtn = document.getElementById('btn-photos-badge') as HTMLButtonElement;
+  private badgeTextEl = document.getElementById('photos-badge-text') as HTMLElement;
+  private moreBtn = document.getElementById('btn-photos-more') as HTMLButtonElement;
 
   private videoEl = document.getElementById('review-video') as HTMLVideoElement;
   private photoEl = document.getElementById('review-photo') as HTMLImageElement;
@@ -24,17 +53,26 @@ export class ReviewView {
   private scrubber = document.getElementById('review-scrubber') as HTMLElement;
   private scrubFill = document.getElementById('review-scrub-fill') as HTMLElement;
   private timeEl = document.getElementById('review-time') as HTMLElement;
+  private filmstripEl = document.getElementById('photos-filmstrip') as HTMLElement;
 
   private saveBtn = document.getElementById('btn-save-clip') as HTMLButtonElement;
-  private shareBtn = document.getElementById('btn-share-clip') as HTMLButtonElement;
+  private heartBtn = document.getElementById('btn-photos-heart') as HTMLButtonElement;
+  private infoBtn = document.getElementById('btn-photos-info') as HTMLButtonElement;
+  private trashBtn = document.getElementById('btn-photos-trash') as HTMLButtonElement;
+  private infoCardEl = document.getElementById('photos-info-card') as HTMLElement;
+  private infoFilenameEl = document.getElementById('info-filename') as HTMLElement;
+  private infoSpecsEl = document.getElementById('info-specs') as HTMLElement;
+  private infoDlBtn = document.getElementById('btn-info-download') as HTMLButtonElement;
   private receiptEl = document.getElementById('save-receipt') as HTMLElement;
 
   private videoUrl: string | null = null;
+  private photoUrl: string | null = null;
   private audioUrl: string | null = null;
   private dualTrackMode = false;
   private durationMs = 0;
   private audioDelaySec = 0;
   private rafId: number | null = null;
+  private activeItem: GalleryItem | null = null;
   private callbacks: ReviewCallbacks;
 
   constructor(callbacks: ReviewCallbacks) {
@@ -52,17 +90,12 @@ export class ReviewView {
     this.audienceBtn.addEventListener('click', () => this.setAudienceMode(true));
     this.exitAudienceBtn.addEventListener('click', () => this.setAudienceMode(false));
 
-    this.videoEl.addEventListener('click', () => {
-      if (!this.exitAudienceBtn.classList.contains('is-hidden')) {
-        if (this.videoEl.paused) {
-          void this.play();
-        } else {
-          this.pause();
-        }
+    const togglePlay = () => {
+      if (this.videoEl.classList.contains('is-hidden')) {
+        // Photo tap toggles clean chrome
+        this.setAudienceMode(this.exitAudienceBtn.classList.contains('is-hidden'));
+        return;
       }
-    });
-
-    this.playBtn.addEventListener('click', () => {
       if (this.videoEl.paused) {
         if (this.getCurrentMs() >= this.durationMs - 80) {
           this.seekTo(0);
@@ -71,7 +104,12 @@ export class ReviewView {
       } else {
         this.pause();
       }
-    });
+    };
+
+    this.videoEl.addEventListener('click', togglePlay);
+    this.photoEl.addEventListener('click', togglePlay);
+    this.playBtn.addEventListener('click', togglePlay);
+    this.badgeBtn.addEventListener('click', togglePlay);
 
     const scrubPointer = (clientX: number) => {
       const rect = this.scrubber.getBoundingClientRect();
@@ -93,20 +131,32 @@ export class ReviewView {
     });
 
     this.saveBtn.addEventListener('click', async () => {
-      this.saveBtn.disabled = true;
-      this.saveBtn.textContent = 'Saving…';
-      try {
-        await this.callbacks.onSaveClip();
-      } finally {
-        this.saveBtn.disabled = false;
-        this.saveBtn.textContent = this.photoEl.classList.contains('is-hidden')
-          ? 'Save Video'
-          : 'Save Photo';
-      }
+      await this.callbacks.onSaveClip();
     });
 
-    this.shareBtn.addEventListener('click', async () => {
-      await this.callbacks.onShareClip();
+    this.moreBtn.addEventListener('click', () => {
+      const open = !this.infoCardEl.classList.contains('is-hidden');
+      this.toggleInfoCard(!open);
+    });
+
+    this.infoBtn.addEventListener('click', () => {
+      const open = !this.infoCardEl.classList.contains('is-hidden');
+      this.toggleInfoCard(!open);
+    });
+
+    this.infoDlBtn.addEventListener('click', async () => {
+      await this.callbacks.onDownloadClip();
+      this.toggleInfoCard(false);
+    });
+
+    this.heartBtn.addEventListener('click', async () => {
+      if (!this.activeItem) return;
+      await this.callbacks.onToggleFavorite(this.activeItem);
+    });
+
+    this.trashBtn.addEventListener('click', async () => {
+      if (!this.activeItem) return;
+      await this.callbacks.onDeleteItem(this.activeItem);
     });
 
     this.videoEl.addEventListener('ended', () => {
@@ -114,21 +164,101 @@ export class ReviewView {
     });
   }
 
-  setAudienceMode(enabled: boolean): void {
-    this.header.classList.toggle('is-hidden', enabled);
-    this.controls.classList.toggle('is-hidden', enabled);
-    this.exitAudienceBtn.classList.toggle('is-hidden', !enabled);
+  private toggleInfoCard(show: boolean): void {
+    this.infoCardEl.classList.toggle('is-hidden', !show);
+    this.infoBtn.classList.toggle('info-active', show);
+    this.infoBtn.setAttribute('aria-pressed', String(show));
   }
 
-  loadPhoto(dataUrl: string): void {
-    this.pause();
-    this.revokeUrls();
-    this.videoEl.classList.add('is-hidden');
-    this.photoEl.classList.remove('is-hidden');
-    this.photoEl.src = dataUrl;
-    this.scrubRow.classList.add('is-hidden');
-    this.saveBtn.textContent = 'Save Photo';
-    this.receiptEl.classList.add('is-hidden');
+  setAudienceMode(enabled: boolean): void {
+    this.header.classList.toggle('is-hidden', enabled);
+    this.subbar.classList.toggle('is-hidden', enabled);
+    this.controls.classList.toggle('is-hidden', enabled);
+    this.exitAudienceBtn.classList.toggle('is-hidden', !enabled);
+    if (enabled) this.toggleInfoCard(false);
+  }
+
+  renderFilmstrip(items: GalleryItem[], activeId: string | null): void {
+    this.filmstripEl.innerHTML = '';
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `filmstrip-item${item.id === activeId ? ' is-active' : ''}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(item.id === activeId));
+      btn.setAttribute('aria-label', `${item.kind} ${item.fileName}`);
+
+      if (item.thumbnailDataUrl) {
+        const img = document.createElement('img');
+        img.src = item.thumbnailDataUrl;
+        img.alt = '';
+        btn.appendChild(img);
+      }
+
+      btn.addEventListener('click', () => {
+        this.callbacks.onSelectGalleryItem(item);
+      });
+      this.filmstripEl.appendChild(btn);
+    }
+
+    const activeEl = this.filmstripEl.querySelector('.filmstrip-item.is-active');
+    activeEl?.scrollIntoView({ inline: 'center', block: 'nearest' });
+  }
+
+  loadGalleryItem(item: GalleryItem): void {
+    this.activeItem = item;
+    const { day, time } = formatPhotoDateParts(item.createdAt);
+    this.dateTitleEl.textContent = day;
+    this.dateTimeEl.textContent = time;
+
+    this.heartBtn.setAttribute('aria-pressed', String(item.favorite));
+    const heartPath = this.heartBtn.querySelector('path');
+    if (heartPath) {
+      heartPath.setAttribute('fill', item.favorite ? 'currentColor' : 'none');
+    }
+
+    this.infoFilenameEl.textContent = item.fileName;
+    const dims = item.orientation === 'portrait' ? '720 × 1280' : '1280 × 720';
+    this.infoSpecsEl.textContent =
+      item.kind === 'photo'
+        ? `${dims} · JPEG`
+        : `${dims} · 30 fps · ${formatTimeMMSS(item.durationMs)}`;
+
+    if (item.kind === 'photo') {
+      this.pause();
+      this.revokeUrls();
+      this.videoEl.classList.add('is-hidden');
+      this.photoEl.classList.remove('is-hidden');
+      this.photoUrl = URL.createObjectURL(item.blob);
+      this.photoEl.src = this.photoUrl;
+      this.scrubRow.classList.add('is-hidden');
+      this.badgeTextEl.textContent = 'PHOTO';
+      this.receiptEl.classList.add('is-hidden');
+      return;
+    }
+
+    this.loadSources({
+      manifest: {
+        version: 1,
+        sessionId: item.id,
+        stage: 'review',
+        attemptId: 1,
+        orientation: item.orientation,
+        lens: '1x',
+        hasSoundTake: true,
+        hasPictureTake: true,
+        hasExport: true,
+        soundDurationMs: item.durationMs,
+        pictureDurationMs: item.durationMs,
+        markers: [],
+        exportMimeType: item.mimeType,
+        exportFileName: item.fileName,
+        saveStatus: item.savedToDevice ? 'saved' : 'none',
+        interruptionNote: null,
+        updatedAt: item.createdAt,
+      },
+      exportBlob: item.blob,
+    });
   }
 
   loadSources(params: {
@@ -144,10 +274,10 @@ export class ReviewView {
     this.photoEl.classList.add('is-hidden');
     this.videoEl.classList.remove('is-hidden');
     this.scrubRow.classList.remove('is-hidden');
-    this.saveBtn.textContent = 'Save Video';
 
     this.durationMs = params.manifest?.soundDurationMs || 0;
     this.audioDelaySec = Math.max(0, (params.audioShiftMs ?? 0) / 1000);
+    this.badgeTextEl.textContent = formatTimeMMSS(this.durationMs);
 
     if (params.exportBlob) {
       this.dualTrackMode = false;
@@ -168,6 +298,7 @@ export class ReviewView {
       if (this.durationMs <= 0 && Number.isFinite(this.videoEl.duration)) {
         this.durationMs = Math.round(this.videoEl.duration * 1000);
       }
+      this.badgeTextEl.textContent = formatTimeMMSS(this.durationMs);
       this.updateTimeUI();
     };
 
@@ -177,7 +308,14 @@ export class ReviewView {
 
   show(): void {
     this.setAudienceMode(false);
+    this.toggleInfoCard(false);
     this.screen.classList.remove('is-hidden');
+  }
+
+  hide(): void {
+    this.pause();
+    this.toggleInfoCard(false);
+    this.screen.classList.add('is-hidden');
   }
 
   isOpen(): boolean {
@@ -194,11 +332,6 @@ export class ReviewView {
     }
   }
 
-  hide(): void {
-    this.pause();
-    this.screen.classList.add('is-hidden');
-  }
-
   updateReceipt(manifest: SessionManifest | null): void {
     if (!manifest) {
       this.receiptEl.classList.add('is-hidden');
@@ -207,11 +340,11 @@ export class ReviewView {
 
     if (manifest.saveStatus === 'saved') {
       this.receiptEl.classList.remove('is-hidden', 'is-error');
-      this.receiptEl.textContent = 'Saved video.';
+      this.receiptEl.textContent = 'Saved';
     } else if (manifest.saveStatus === 'failed') {
       this.receiptEl.classList.remove('is-hidden');
       this.receiptEl.classList.add('is-error');
-      this.receiptEl.textContent = 'Save failed. Try Download / Share.';
+      this.receiptEl.textContent = 'Save failed';
     } else {
       this.receiptEl.classList.add('is-hidden');
     }
@@ -226,8 +359,7 @@ export class ReviewView {
     if (Number.isFinite(clampedSec)) {
       this.videoEl.currentTime = clampedSec;
       if (this.dualTrackMode && this.audioEl.src) {
-        const audioSec = Math.max(0, clampedSec - this.audioDelaySec);
-        this.audioEl.currentTime = audioSec;
+        this.audioEl.currentTime = Math.max(0, clampedSec - this.audioDelaySec);
       }
     }
     this.updateTimeUI();
@@ -296,7 +428,7 @@ export class ReviewView {
     const pct = Math.max(0, Math.min(100, (cur / total) * 100));
     this.scrubFill.style.width = `${pct}%`;
     this.scrubber.setAttribute('aria-valuenow', String(Math.round(pct)));
-    this.timeEl.textContent = `${formatTimeMMSS(cur)} / ${formatTimeMMSS(this.durationMs)}`;
+    this.timeEl.textContent = formatTimeMMSS(cur);
   }
 
   private setPlayIcon(playing: boolean): void {
@@ -309,6 +441,10 @@ export class ReviewView {
     if (this.videoUrl) {
       URL.revokeObjectURL(this.videoUrl);
       this.videoUrl = null;
+    }
+    if (this.photoUrl) {
+      URL.revokeObjectURL(this.photoUrl);
+      this.photoUrl = null;
     }
     if (this.audioUrl) {
       URL.revokeObjectURL(this.audioUrl);

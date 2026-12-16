@@ -53,8 +53,9 @@ async function canUseWebCodecsMp4(width: number, height: number): Promise<boolea
       codec: 'avc1.42E01F',
       width,
       height,
-      bitrate: 5_000_000,
+      bitrate: 3_500_000,
       framerate: 30,
+      hardwareAcceleration: 'prefer-hardware',
     });
     const aCheck = await AudioEncoder.isConfigSupported({
       codec: 'mp4a.40.2',
@@ -219,8 +220,9 @@ async function composeWithWebCodecs(options: CompositeOptions): Promise<Composit
       codec: 'avc1.42E01F',
       width,
       height,
-      bitrate: 5_500_000,
+      bitrate: 3_500_000,
       framerate: 30,
+      hardwareAcceleration: 'prefer-hardware',
     });
 
     const audioEncoder = new AudioEncoder({

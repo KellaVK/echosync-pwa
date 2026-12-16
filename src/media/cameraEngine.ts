@@ -11,9 +11,10 @@ export interface SinglePassCaptureResult {
 }
 
 export function getTargetDimensions(orientation: Orientation): { width: number; height: number } {
+  // 720p HD target keeps mobile WebCodecs encoding crisp and fast for immediate sharing
   return orientation === 'portrait'
-    ? { width: 1080, height: 1920 }
-    : { width: 1920, height: 1080 };
+    ? { width: 720, height: 1280 }
+    : { width: 1280, height: 720 };
 }
 
 export function getLensZoomMultiplier(lens: LensFactor): number {
