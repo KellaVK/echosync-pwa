@@ -983,6 +983,55 @@ dialog.ios-dialog::backdrop {
   color: #ff8e88;
 }
 
+/* iOS Alert Action Sheet */
+dialog.ios-alert {
+  max-width: 300px;
+}
+
+.alert-sheet {
+  background: rgba(34, 34, 36, 0.96);
+  border-radius: 16px;
+  padding: 18px 14px 14px;
+  text-align: center;
+  border: 1px solid var(--cam-hairline);
+}
+
+.alert-sheet h1 {
+  margin: 0 0 6px;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.alert-body {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--cam-muted);
+}
+
+.alert-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.alert-btn {
+  min-height: 44px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.alert-btn.cancel {
+  background: var(--cam-surface-2);
+  color: var(--cam-white);
+}
+
+.alert-btn.destructive {
+  background: rgba(255, 59, 48, 0.2);
+  color: #ff6961;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

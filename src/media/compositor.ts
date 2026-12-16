@@ -39,14 +39,41 @@ export function validateDurationAlignment(
   return { ok: true, shortfallMs };
 }
 
-async function canUseWebCodecsMp4(width: number, height: number): Promise<boolean> {
-  if (
-    typeof VideoEncoder === 'undefined' ||
-    typeof AudioEncoder === 'undefined' ||
-    typeof VideoFrame === 'undefined' ||
-    typeof AudioData === 'undefined'
-  ) {
-    return false;
+async function pickAudioEncoderConfig(): Promise<{
+  sampleRate: number;
+  numberOfChannels: number;
+} | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    return null;
+  }
+  const attempts = [
+    { sampleRate: 48000, numberOfChannels: 1 },
+    { sampleRate: 48000, numberOfChannels: 2 },
+    { sampleRate: 44100, numberOfChannels: 2 },
+    { sampleRate: 44100, numberOfChannels: 1 },
+  ];
+  for (const cfg of attempts) {
+    try {
+      const res = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2',
+        sampleRate: cfg.sampleRate,
+        numberOfChannels: cfg.numberOfChannels,
+        bitrate: 128_000,
+      });
+      if (res.supported) return cfg;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+async function getWebCodecsMp4Config(
+  width: number,
+  height: number,
+): Promise<{ sampleRate: number; numberOfChannels: number } | null> {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+    return null;
   }
   try {
     const vCheck = await VideoEncoder.isConfigSupported({
@@ -57,15 +84,10 @@ async function canUseWebCodecsMp4(width: number, height: number): Promise<boolea
       framerate: 30,
       hardwareAcceleration: 'prefer-hardware',
     });
-    const aCheck = await AudioEncoder.isConfigSupported({
-      codec: 'mp4a.40.2',
-      sampleRate: 48000,
-      numberOfChannels: 1,
-      bitrate: 128_000,
-    });
-    return Boolean(vCheck.supported && aCheck.supported);
+    if (!vCheck.supported) return null;
+    return await pickAudioEncoderConfig();
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -178,7 +200,10 @@ async function decodeSplitAudio(options: CompositeOptions) {
   }
 }
 
-async function composeWithWebCodecs(options: CompositeOptions): Promise<CompositeResult> {
+async function composeWithWebCodecs(
+  options: CompositeOptions,
+  audioCfg: { sampleRate: number; numberOfChannels: number },
+): Promise<CompositeResult> {
   const { width, height } = getTargetDimensions(options.orientation);
   const { audioBuffer, durationMs: decodedAudioMs } = await decodeSplitAudio(options);
   const soundDur = Math.max(500, decodedAudioMs || options.soundDurationMs);
@@ -191,6 +216,8 @@ async function composeWithWebCodecs(options: CompositeOptions): Promise<Composit
 
   const video = await loadVideoElement(options.pictureBlob);
   const videoUrl = video.src;
+  video.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;opacity:0;pointer-events:none;';
+  document.body.appendChild(video);
 
   try {
     const muxer = new Muxer({
@@ -202,8 +229,8 @@ async function composeWithWebCodecs(options: CompositeOptions): Promise<Composit
       },
       audio: {
         codec: 'aac',
-        numberOfChannels: 1,
-        sampleRate: 48000,
+        numberOfChannels: audioCfg.numberOfChannels,
+        sampleRate: audioCfg.sampleRate,
       },
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset',
@@ -234,32 +261,55 @@ async function composeWithWebCodecs(options: CompositeOptions): Promise<Composit
 
     audioEncoder.configure({
       codec: 'mp4a.40.2',
-      sampleRate: 48000,
-      numberOfChannels: 1,
+      sampleRate: audioCfg.sampleRate,
+      numberOfChannels: audioCfg.numberOfChannels,
       bitrate: 128_000,
     });
 
     options.onProgress?.(0.15, 'Aligning audio offset…');
+    // Resample if audioBuffer.sampleRate differs from encoder sampleRate
+    const rawChannel = audioBuffer.getChannelData(0);
+    let resampled = rawChannel;
+    if (audioBuffer.sampleRate !== audioCfg.sampleRate) {
+      const ratio = audioCfg.sampleRate / audioBuffer.sampleRate;
+      const newLen = Math.max(1, Math.round(rawChannel.length * ratio));
+      resampled = new Float32Array(newLen);
+      for (let i = 0; i < newLen; i++) {
+        const srcIdx = Math.min(rawChannel.length - 1, Math.floor(i / ratio));
+        resampled[i] = rawChannel[srcIdx];
+      }
+    }
+
     const monoSamples = buildTimeShiftedPcm(
-      audioBuffer.getChannelData(0),
-      48000,
+      resampled,
+      audioCfg.sampleRate,
       plan.audioDelayMs,
       plan.audioTrimStartMs,
       targetDurationMs,
     );
 
-    const chunkSize = 4800;
+    const chunkSize = Math.round(audioCfg.sampleRate * 0.1);
     for (let offset = 0; offset < monoSamples.length; offset += chunkSize) {
       const length = Math.min(chunkSize, monoSamples.length - offset);
       const slice = monoSamples.slice(offset, offset + length);
-      const timestampUs = Math.round((offset / 48000) * 1_000_000);
+      let planarData: Float32Array<ArrayBuffer>;
+      if (audioCfg.numberOfChannels === 2) {
+        planarData = new Float32Array(new ArrayBuffer(length * 2 * 4));
+        planarData.set(slice, 0);
+        planarData.set(slice, length);
+      } else {
+        planarData = new Float32Array(new ArrayBuffer(length * 4));
+        planarData.set(slice);
+      }
+
+      const timestampUs = Math.round((offset / audioCfg.sampleRate) * 1_000_000);
       const audioData = new AudioData({
         format: 'f32-planar',
-        sampleRate: 48000,
+        sampleRate: audioCfg.sampleRate,
         numberOfFrames: length,
-        numberOfChannels: 1,
+        numberOfChannels: audioCfg.numberOfChannels,
         timestamp: timestampUs,
-        data: slice,
+        data: planarData,
       });
       audioEncoder.encode(audioData);
       audioData.close();
@@ -333,6 +383,8 @@ async function composeWithMediaRecorderFallback(
 
   const video = await loadVideoElement(options.pictureBlob);
   const videoUrl = video.src;
+  video.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;opacity:0;pointer-events:none;';
+  document.body.appendChild(video);
 
   const AudioCtx =
     window.AudioContext ||
@@ -439,6 +491,7 @@ async function composeWithMediaRecorderFallback(
       pipeline: 'mediarecorder-fallback',
     };
   } finally {
+    video.remove();
     URL.revokeObjectURL(videoUrl);
     await audioCtx.close().catch(() => {});
   }
@@ -449,11 +502,11 @@ export async function composeEchoSyncClip(
 ): Promise<CompositeResult> {
   options.onProgress?.(0.05, 'Checking media tracks…');
   const { width, height } = getTargetDimensions(options.orientation);
-  const webCodecsOk = await canUseWebCodecsMp4(width, height);
+  const audioCfg = await getWebCodecsMp4Config(width, height);
 
-  if (webCodecsOk) {
+  if (audioCfg) {
     try {
-      return await composeWithWebCodecs(options);
+      return await composeWithWebCodecs(options, audioCfg);
     } catch {
       // Graceful fallback to synchronized MediaRecorder stream
     }

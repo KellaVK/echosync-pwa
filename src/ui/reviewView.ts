@@ -9,6 +9,7 @@ export interface ReviewCallbacks {
   onSelectGalleryItem: (item: GalleryItem) => void;
   onToggleFavorite: (item: GalleryItem) => Promise<void>;
   onDeleteItem: (item: GalleryItem) => Promise<void>;
+  onDeleteAllItems: () => Promise<void>;
 }
 
 function formatPhotoDateParts(timestamp: number): { day: string; time: string } {
@@ -41,8 +42,13 @@ export class ReviewView {
   private dateTitleEl = document.getElementById('photos-date-title') as HTMLElement;
   private dateTimeEl = document.getElementById('photos-date-time') as HTMLElement;
   private badgeBtn = document.getElementById('btn-photos-badge') as HTMLButtonElement;
+  private badgeIconEl = document.getElementById('photos-badge-icon') as unknown as SVGElement;
   private badgeTextEl = document.getElementById('photos-badge-text') as HTMLElement;
   private moreBtn = document.getElementById('btn-photos-more') as HTMLButtonElement;
+  private deleteDialog = document.getElementById('dialog-delete-item') as HTMLDialogElement;
+  private deleteTitleEl = document.getElementById('delete-item-title') as HTMLElement;
+  private deleteOneBtn = document.getElementById('btn-confirm-delete-one') as HTMLButtonElement;
+  private deleteAllBtn = document.getElementById('btn-confirm-delete-all') as HTMLButtonElement;
 
   private videoEl = document.getElementById('review-video') as HTMLVideoElement;
   private photoEl = document.getElementById('review-photo') as HTMLImageElement;
@@ -73,6 +79,7 @@ export class ReviewView {
   private audioDelaySec = 0;
   private rafId: number | null = null;
   private activeItem: GalleryItem | null = null;
+  private galleryCount = 0;
   private callbacks: ReviewCallbacks;
 
   constructor(callbacks: ReviewCallbacks) {
@@ -130,8 +137,8 @@ export class ReviewView {
       dragging = false;
     });
 
-    this.saveBtn.addEventListener('click', async () => {
-      await this.callbacks.onSaveClip();
+    this.saveBtn.addEventListener('click', () => {
+      void this.callbacks.onSaveClip();
     });
 
     this.moreBtn.addEventListener('click', () => {
@@ -154,9 +161,23 @@ export class ReviewView {
       await this.callbacks.onToggleFavorite(this.activeItem);
     });
 
-    this.trashBtn.addEventListener('click', async () => {
-      if (!this.activeItem) return;
-      await this.callbacks.onDeleteItem(this.activeItem);
+    this.trashBtn.addEventListener('click', () => {
+      if (!this.activeItem && this.galleryCount === 0) return;
+      const isPhoto = this.activeItem?.kind === 'photo';
+      this.deleteTitleEl.textContent = isPhoto ? 'Delete Photo?' : 'Delete Video?';
+      this.deleteOneBtn.textContent = isPhoto ? 'Delete Photo' : 'Delete Video';
+      this.deleteAllBtn.classList.toggle('is-hidden', this.galleryCount <= 1);
+      this.deleteDialog.showModal();
+    });
+
+    this.deleteDialog.addEventListener('close', () => {
+      const choice = this.deleteDialog.returnValue;
+      this.deleteDialog.returnValue = '';
+      if (choice === 'delete-one' && this.activeItem) {
+        void this.callbacks.onDeleteItem(this.activeItem);
+      } else if (choice === 'delete-all') {
+        void this.callbacks.onDeleteAllItems();
+      }
     });
 
     this.videoEl.addEventListener('ended', () => {
@@ -179,6 +200,7 @@ export class ReviewView {
   }
 
   renderFilmstrip(items: GalleryItem[], activeId: string | null): void {
+    this.galleryCount = items.length;
     this.filmstripEl.innerHTML = '';
     for (const item of items) {
       const btn = document.createElement('button');
@@ -232,10 +254,13 @@ export class ReviewView {
       this.photoUrl = URL.createObjectURL(item.blob);
       this.photoEl.src = this.photoUrl;
       this.scrubRow.classList.add('is-hidden');
+      this.badgeIconEl.classList.add('is-hidden');
       this.badgeTextEl.textContent = 'PHOTO';
       this.receiptEl.classList.add('is-hidden');
       return;
     }
+
+    this.badgeIconEl.classList.remove('is-hidden');
 
     this.loadSources({
       manifest: {
@@ -274,6 +299,7 @@ export class ReviewView {
     this.photoEl.classList.add('is-hidden');
     this.videoEl.classList.remove('is-hidden');
     this.scrubRow.classList.remove('is-hidden');
+    this.badgeIconEl.classList.remove('is-hidden');
 
     this.durationMs = params.manifest?.soundDurationMs || 0;
     this.audioDelaySec = Math.max(0, (params.audioShiftMs ?? 0) / 1000);
@@ -323,6 +349,8 @@ export class ReviewView {
   }
 
   setRenderProgress(active: boolean, fraction = 0, label = 'Preparing video…'): void {
+    this.saveBtn.disabled = active;
+    this.infoDlBtn.disabled = active;
     if (active) {
       this.receiptEl.classList.remove('is-hidden', 'is-error');
       const pct = Math.max(5, Math.min(99, Math.round(fraction * 100)));

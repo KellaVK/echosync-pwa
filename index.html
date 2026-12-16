@@ -304,7 +304,7 @@
 
         <div class="photos-subbar">
           <button id="btn-photos-badge" type="button" class="photos-mini-badge" aria-label="Toggle playback">
-            <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+            <svg id="photos-badge-icon" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
               <rect x="4" y="5" width="16" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.8" />
               <path d="M10 9.5l5 2.5-5 2.5v-5z" fill="currentColor" />
             </svg>
@@ -531,6 +531,25 @@
             </button>
           </div>
         </div>
+      </div>
+    </dialog>
+
+    <!-- Native Modal Dialog: Delete from Camera Roll -->
+    <dialog id="dialog-delete-item" closedby="any" aria-labelledby="delete-item-title" class="ios-dialog ios-alert">
+      <div class="alert-sheet">
+        <h1 id="delete-item-title">Delete from Camera Roll?</h1>
+        <p id="delete-item-body" class="alert-body">
+          This clip will be removed from your in-app camera roll.
+        </p>
+        <form method="dialog" class="alert-stack">
+          <button id="btn-confirm-delete-one" type="submit" value="delete-one" class="alert-btn destructive">
+            Delete Clip
+          </button>
+          <button id="btn-confirm-delete-all" type="submit" value="delete-all" class="alert-btn destructive is-hidden">
+            Clear All Items
+          </button>
+          <button type="submit" value="cancel" class="alert-btn cancel" autofocus>Cancel</button>
+        </form>
       </div>
     </dialog>
 

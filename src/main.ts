@@ -111,7 +111,12 @@ class EchoSyncCameraApp {
       onDeleteItem: async (item) => {
         await deleteGalleryItem(item.id);
         this.gallery = await loadGalleryItems();
+        if (this.gallery.length === 0) {
+          this.mediaData = null;
+          await deleteDraftData();
+        }
         this.updateLastClipThumbnail();
+        this.applySettingsToUI();
         const next = this.gallery.at(-1) ?? null;
         this.selectedItem = next;
         if (!next) {
@@ -120,6 +125,16 @@ class EchoSyncCameraApp {
         }
         this.reviewView.renderFilmstrip(this.gallery, next.id);
         this.reviewView.loadGalleryItem(next);
+      },
+      onDeleteAllItems: async () => {
+        await deleteDraftData();
+        await deleteLocalExportData();
+        this.mediaData = null;
+        this.gallery = [];
+        this.selectedItem = null;
+        this.updateLastClipThumbnail();
+        this.applySettingsToUI();
+        this.reviewView.hide();
       },
     });
   }
@@ -626,26 +641,9 @@ class EchoSyncCameraApp {
     const target = this.selectedItem ?? this.gallery.at(-1) ?? null;
     if (target) {
       this.selectedItem = target;
+      this.reviewView.setRenderProgress(false);
       this.reviewView.renderFilmstrip(this.gallery, target.id);
       this.reviewView.loadGalleryItem(target);
-      this.reviewView.show();
-      return;
-    }
-
-    if (this.mediaData?.pictureBlob && this.mediaData?.soundBlob) {
-      const snap = this.coordinator.snapshot;
-      const dur = snap.soundDurationMs || 4000;
-      const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
-      this.reviewView.renderFilmstrip(this.gallery, null);
-      this.reviewView.loadSources({
-        manifest: {
-          ...snap,
-          soundDurationMs: plan.outputDurationMs,
-        },
-        pictureBlob: this.mediaData.pictureBlob,
-        soundBlob: this.mediaData.soundBlob,
-        audioShiftMs: plan.audioDelayMs,
-      });
       this.reviewView.show();
     }
   }
@@ -672,29 +670,25 @@ class EchoSyncCameraApp {
   }
 
   private async handleSaveOrShareActive(): Promise<void> {
-    // Wait only if background MP4 composition is still finishing
-    if (this.isComposing && this.composePromise) {
-      this.reviewView.setRenderProgress(true, 0.5, 'Finalizing MP4…');
-      await this.composePromise;
-      this.reviewView.setRenderProgress(false);
-    }
-
+    if (this.isComposing) return;
     const item = this.selectedItem ?? this.gallery.at(-1);
     if (!item) return;
 
-    const isCoarseTouch =
+    const cleanMime = item.mimeType.split(';')[0] || (item.kind === 'photo' ? 'image/jpeg' : 'video/mp4');
+    const isTouchDevice =
       typeof window !== 'undefined' &&
-      window.matchMedia?.('(pointer: coarse)').matches;
-    const file = new File([item.blob], item.fileName, { type: item.mimeType });
+      (navigator.maxTouchPoints > 0 || window.matchMedia?.('(pointer: coarse)').matches);
+    const file = new File([item.blob], item.fileName, { type: cleanMime });
 
-    // On iOS/mobile touch devices, native Share Sheet lets 1-tap "Save Video" into Photos
+    // On iOS/iPadOS/mobile touch devices, call navigator.share({ files }) synchronously
+    // inside the tap handler with ONLY `files` so iOS shows "Save Video" / "Save Image" to Camera Roll.
     if (
-      isCoarseTouch &&
+      isTouchDevice &&
       typeof navigator.share === 'function' &&
       (!navigator.canShare || navigator.canShare({ files: [file] }))
     ) {
       try {
-        await navigator.share({ files: [file], title: item.fileName });
+        await navigator.share({ files: [file] });
         const updated: GalleryItem = { ...item, savedToDevice: true };
         await saveGalleryItem(updated);
         this.gallery = await loadGalleryItems();
