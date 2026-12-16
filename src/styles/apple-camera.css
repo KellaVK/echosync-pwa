@@ -527,6 +527,7 @@ button:disabled {
   justify-content: space-between;
   padding: max(12px, env(safe-area-inset-top, 0px)) 16px 6px;
   background: var(--cam-black);
+  container-type: inline-size;
   z-index: 5;
 }
 
@@ -564,7 +565,9 @@ button:disabled {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 5px 22px;
+  width: clamp(120px, 40cqw, 160px);
+  min-height: 44px;
+  padding: 4px 10px;
   border-radius: 999px;
   background: rgba(44, 44, 46, 0.72);
   backdrop-filter: blur(18px);
@@ -574,8 +577,12 @@ button:disabled {
 }
 
 .photos-date-day {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--cam-white);
 }
 
@@ -753,7 +760,7 @@ button:disabled {
   gap: 2px;
   overflow-x: auto;
   padding-block: 2px;
-  min-height: 42px;
+  min-height: 36px;
   scrollbar-width: none;
 }
 
@@ -762,25 +769,25 @@ button:disabled {
 }
 
 .filmstrip-item {
-  width: 26px;
-  height: 36px;
-  min-width: 26px;
-  min-height: 36px;
+  width: 22px;
+  height: 31px;
+  min-width: 22px;
+  min-height: 31px;
   border-radius: 3px;
   overflow: hidden;
   background: var(--cam-surface);
   flex-shrink: 0;
-  opacity: 0.78;
+  opacity: 0.9;
   transition: transform 0.15s ease, opacity 0.15s ease, margin 0.15s ease;
 }
 
 .filmstrip-item.is-active {
   width: 32px;
-  height: 40px;
+  height: 32px;
   min-width: 32px;
-  margin-inline: 5px;
+  margin-inline: 7px;
   opacity: 1;
-  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.9);
+  box-shadow: none;
 }
 
 .filmstrip-item img {
@@ -1055,4 +1062,82 @@ dialog.ios-alert {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+
+/* Portrait stills: keep the 3:4 viewfinder and reserve the black control bands. */
+@media (min-height: 640px) {
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) {
+    --still-viewfinder: min(calc(min(100vw, 440px) * 4 / 3), calc(100dvh - 240px));
+    --still-top-band: max(calc(env(safe-area-inset-top, 0px) + 43px), calc((100dvh - var(--still-viewfinder)) * .38));
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-topbar {
+    flex: 0 0 var(--still-top-band);
+    align-items: center;
+    padding-bottom: 0;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-stage-wrap {
+    flex: 0 0 var(--still-viewfinder);
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-deck {
+    flex: 1 1 auto;
+    justify-content: space-between;
+    padding-top: 15px;
+    padding-bottom: max(26px, env(safe-area-inset-bottom, 0px));
+    padding-inline: max(28px, env(safe-area-inset-left, 0px)) max(28px, env(safe-area-inset-right, 0px));
+    gap: 10px;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-lens-bar {
+    background: transparent;
+    padding: 0;
+    gap: 1px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .lens-btn {
+    width: 36px;
+    height: 36px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-topbar-icons {
+    gap: 2px;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-bottom-row {
+    gap: 8px;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .cam-mode-pill {
+    min-width: 0;
+    flex: 1 1 0;
+    overflow-x: auto;
+    justify-content: start;
+    scrollbar-width: none;
+    padding: 3px;
+  }
+
+  .camera-shell[data-orientation="portrait"]:is([data-mode="photo"], [data-mode="portrait"]) .mode-btn {
+    flex: 1 0 auto;
+    padding-inline: clamp(6px, 2.3vw, 15px);
+    font-weight: 600;
+    letter-spacing: 0;
+  }
+}
+
+/* The reference uses separate floating circles around the action group. */
+.photos-toolbar {
+  padding-inline: 10px;
+}
+.photos-center-pill .photos-pill-icon {
+  flex: 0 0 44px;
+}
+.photos-filmstrip {
+  padding-inline: 20px;
 }

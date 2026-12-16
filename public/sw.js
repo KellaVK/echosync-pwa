@@ -1,4 +1,4 @@
-const CACHE_NAME = 'echosync-camera-v7';
+const CACHE_NAME = 'echosync-camera-v8';
 const APP_SHELL = [
   './',
   './index.html',
