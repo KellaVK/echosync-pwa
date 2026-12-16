@@ -12,14 +12,19 @@ import {
   saveSettings,
   type GalleryItem,
 } from './core/storage';
-import { computeAutoSyncPlan, formatTimeMMSS } from './core/timing';
+import { formatTimeMMSS } from './core/timing';
 import type {
   CameraUiMode,
   LensFactor,
   MediaStoreData,
   SessionSettings,
 } from './core/types';
-import { CameraEngine, getLensZoomMultiplier } from './media/cameraEngine';
+import { getUnlockedAudioContext } from './media/audioContext';
+import {
+  CameraEngine,
+  getLensZoomMultiplier,
+  type EncodedVideoEntry,
+} from './media/cameraEngine';
 import { composeEchoSyncClip } from './media/compositor';
 import { setupDialogPolyfills } from './ui/notifications';
 import { ReviewView } from './ui/reviewView';
@@ -78,6 +83,9 @@ class EchoSyncCameraApp {
   private isRecordingSinglePass = false;
   private isComposing = false;
   private composePromise: Promise<void> | null = null;
+  private lastEncodedChunks: EncodedVideoEntry[] | undefined;
+  private lastRawPcm: Float32Array | undefined;
+  private lastPcmSampleRate = 48000;
   private timerRaf: number | null = null;
   private focusFadeTimer: number | null = null;
   private livePhotoTapTimes: number[] = [];
@@ -295,15 +303,22 @@ class EchoSyncCameraApp {
     });
 
     this.reapplyOffsetBtn.addEventListener('click', async () => {
-      const videoBlob = this.mediaData?.pictureBlob;
-      const audioBlob = this.mediaData?.soundBlob;
-      if (!videoBlob || !audioBlob) return;
+      if (!this.lastRawPcm || (!this.lastEncodedChunks?.length && !this.mediaData?.pictureBlob)) {
+        return;
+      }
       const snap = this.coordinator.snapshot;
-      const dur = snap.pictureDurationMs || this.selectedItem?.durationMs || 4000;
+      const dur = snap.soundDurationMs || this.selectedItem?.durationMs || 4000;
       this.reapplyOffsetBtn.disabled = true;
       this.reapplyOffsetBtn.textContent = 'Applying…';
       try {
-        await this.composeFromSinglePass(snap.attemptId, videoBlob, audioBlob, dur);
+        await this.composeFromSinglePass(snap.attemptId, {
+          encodedVideoChunks: this.lastEncodedChunks,
+          videoBlob: this.mediaData?.pictureBlob,
+          audioBlob: this.mediaData?.soundBlob,
+          rawPcm: this.lastRawPcm,
+          pcmSampleRate: this.lastPcmSampleRate,
+          durationMs: dur,
+        });
       } finally {
         this.reapplyOffsetBtn.disabled = false;
         this.reapplyOffsetBtn.textContent = 'Re-Apply Offset';
@@ -314,6 +329,8 @@ class EchoSyncCameraApp {
       await deleteDraftData();
       await deleteLocalExportData();
       this.mediaData = null;
+      this.lastEncodedChunks = undefined;
+      this.lastRawPcm = undefined;
       this.gallery = [];
       this.selectedItem = null;
       this.updateLastClipThumbnail();
@@ -382,7 +399,10 @@ class EchoSyncCameraApp {
     this.toggleDemoBtn.setAttribute('aria-pressed', String(this.settings.demoMode));
     this.valDemo.textContent = this.settings.demoMode ? 'On' : 'Off';
 
-    this.reapplyOffsetBtn.disabled = !(this.mediaData?.pictureBlob && this.mediaData?.soundBlob);
+    this.reapplyOffsetBtn.disabled = !(
+      this.lastRawPcm &&
+      (this.lastEncodedChunks?.length || this.mediaData?.pictureBlob)
+    );
 
     const zoom = getLensZoomMultiplier(this.settings.lens);
     const mirror = this.camera.currentFacingMode === 'user' ? -1 : 1;
@@ -425,6 +445,9 @@ class EchoSyncCameraApp {
       await this.captureStillPhoto();
       return;
     }
+
+    // Unlock AudioContext synchronously inside user click before any async calls
+    getUnlockedAudioContext();
 
     if (this.isRecordingSinglePass) {
       await this.stopSinglePass();
@@ -526,6 +549,10 @@ class EchoSyncCameraApp {
       const result = await this.camera.stopSinglePassRecording();
       if (!this.coordinator.isCurrentAttempt(attemptId)) return;
 
+      this.lastEncodedChunks = result.encodedVideoChunks;
+      this.lastRawPcm = result.rawPcm;
+      this.lastPcmSampleRate = result.pcmSampleRate;
+
       this.mediaData = {
         sessionId: snap.sessionId,
         pictureBlob: result.videoBlob,
@@ -540,12 +567,14 @@ class EchoSyncCameraApp {
       await persistActiveManifest(this.coordinator.snapshot);
 
       this.isComposing = true;
-      this.composePromise = this.composeFromSinglePass(
-        attemptId,
-        result.videoBlob,
-        result.audioBlob,
-        result.durationMs,
-      );
+      this.composePromise = this.composeFromSinglePass(attemptId, {
+        encodedVideoChunks: result.encodedVideoChunks,
+        videoBlob: result.videoBlob,
+        audioBlob: result.audioBlob,
+        rawPcm: result.rawPcm,
+        pcmSampleRate: result.pcmSampleRate,
+        durationMs: result.durationMs,
+      });
     } catch {
       this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
     }
@@ -553,16 +582,24 @@ class EchoSyncCameraApp {
 
   private async composeFromSinglePass(
     attemptId: number,
-    videoBlob: Blob,
-    audioBlob: Blob,
-    durationMs: number,
+    source: {
+      encodedVideoChunks?: EncodedVideoEntry[];
+      videoBlob?: Blob;
+      audioBlob?: Blob;
+      rawPcm?: Float32Array;
+      pcmSampleRate?: number;
+      durationMs: number;
+    },
   ): Promise<void> {
     try {
       const composed = await composeEchoSyncClip({
-        pictureBlob: videoBlob,
-        soundBlob: audioBlob,
-        soundDurationMs: durationMs,
-        pictureDurationMs: durationMs,
+        encodedVideoChunks: source.encodedVideoChunks,
+        pictureBlob: source.videoBlob,
+        soundBlob: source.audioBlob,
+        rawPcm: source.rawPcm,
+        pcmSampleRate: source.pcmSampleRate,
+        soundDurationMs: source.durationMs,
+        pictureDurationMs: source.durationMs,
         audioShiftMs: this.settings.audioShiftMs,
         orientation: this.settings.orientation,
         onProgress: (fraction, label) => {
@@ -618,23 +655,8 @@ class EchoSyncCameraApp {
   }
 
   private async openViewer(): Promise<void> {
-    if (this.isComposing && this.mediaData?.pictureBlob && this.mediaData?.soundBlob) {
-      const snap = this.coordinator.snapshot;
-      const dur = snap.soundDurationMs || 4000;
-      const plan = computeAutoSyncPlan(dur, dur, this.settings.audioShiftMs);
-      this.reviewView.renderFilmstrip(this.gallery, null);
-      this.reviewView.loadSources({
-        manifest: {
-          ...snap,
-          soundDurationMs: plan.outputDurationMs,
-        },
-        pictureBlob: this.mediaData.pictureBlob,
-        soundBlob: this.mediaData.soundBlob,
-        audioShiftMs: plan.audioDelayMs,
-      });
-      this.reviewView.setRenderProgress(true, 0.25, 'Preparing video…');
-      this.reviewView.show();
-      return;
+    if (this.isComposing && this.composePromise) {
+      await this.composePromise;
     }
 
     this.gallery = await loadGalleryItems();

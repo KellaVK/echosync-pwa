@@ -1,9 +1,17 @@
 import type { FingerValue, LensFactor, Orientation } from '../core/types';
-import { pickSupportedAudioMimeType } from './audioEngine';
+import { encodePcmToWavBlob, getUnlockedAudioContext } from './audioContext';
+
+export interface EncodedVideoEntry {
+  chunk: EncodedVideoChunk;
+  meta?: EncodedVideoChunkMetadata;
+}
 
 export interface SinglePassCaptureResult {
-  videoBlob: Blob;
+  encodedVideoChunks?: EncodedVideoEntry[];
+  videoBlob?: Blob;
   audioBlob: Blob;
+  rawPcm: Float32Array;
+  pcmSampleRate: number;
   durationMs: number;
   width: number;
   height: number;
@@ -11,7 +19,6 @@ export interface SinglePassCaptureResult {
 }
 
 export function getTargetDimensions(orientation: Orientation): { width: number; height: number } {
-  // 720p HD target keeps mobile WebCodecs encoding crisp and fast for immediate sharing
   return orientation === 'portrait'
     ? { width: 720, height: 1280 }
     : { width: 1280, height: 720 };
@@ -28,12 +35,12 @@ export function getLensZoomMultiplier(lens: LensFactor): number {
   }
 }
 
-export function pickSupportedCombinedMimeType(): string {
+export function pickSupportedVideoOnlyMimeType(): string {
   const candidates = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1.42E01E',
     'video/mp4',
-    'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
     'video/webm',
   ];
   for (const type of candidates) {
@@ -42,6 +49,43 @@ export function pickSupportedCombinedMimeType(): string {
     }
   }
   return '';
+}
+
+async function canUseLiveVideoEncoder(width: number, height: number): Promise<boolean> {
+  if (
+    typeof VideoEncoder === 'undefined' ||
+    typeof AudioEncoder === 'undefined' ||
+    typeof VideoFrame === 'undefined' ||
+    typeof AudioData === 'undefined'
+  ) {
+    return false;
+  }
+  try {
+    const vCheck = await VideoEncoder.isConfigSupported({
+      codec: 'avc1.42E01F',
+      width,
+      height,
+      bitrate: 3_500_000,
+      framerate: 30,
+      hardwareAcceleration: 'prefer-hardware',
+    });
+    if (!vCheck.supported) return false;
+
+    for (const ch of [1, 2]) {
+      for (const sr of [48000, 44100]) {
+        const aCheck = await AudioEncoder.isConfigSupported({
+          codec: 'mp4a.40.2',
+          sampleRate: sr,
+          numberOfChannels: ch,
+          bitrate: 128_000,
+        });
+        if (aCheck.supported) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export class CameraEngine {
@@ -53,19 +97,33 @@ export class CameraEngine {
   private lens: LensFactor = '1x';
   private exposureBias = 0;
 
-  // Clean offscreen canvas for aspect-locked, transform-applied, overlay-free capture
   private recordCanvas: HTMLCanvasElement;
   private recordCtx: CanvasRenderingContext2D;
   private drawRaf: number | null = null;
 
-  // Single-pass synchronized A/V recording state
-  private avRecorder: MediaRecorder | null = null;
-  private audioSplitRecorder: MediaRecorder | null = null;
+  // Live WebCodecs VideoEncoder state
+  private liveVideoEncoder: VideoEncoder | null = null;
+  private encodedVideoChunks: EncodedVideoEntry[] = [];
+  private encodedFrameCount = 0;
+  private lastEncodedPerfMs = 0;
+  private lastEncodedTimestampUs = -1;
+
+  // Fallback MediaRecorder (video-only)
+  private videoRecorder: MediaRecorder | null = null;
+  private videoChunks: Blob[] = [];
+
+  // Direct PCM Audio Capture state
   private micStream: MediaStream | null = null;
-  private audioCtx: AudioContext | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
+  private scriptProcessor: ScriptProcessorNode | null = null;
+  private muteGain: GainNode | null = null;
+  private demoOsc: OscillatorNode | null = null;
+  private demoGain: GainNode | null = null;
   private demoAudioInterval: number | null = null;
-  private avChunks: Blob[] = [];
-  private audioChunks: Blob[] = [];
+  private pcmChunks: Float32Array[] = [];
+  private pcmSampleRate = 48000;
+  private isCapturingAudio = false;
+
   private recordStartMs = 0;
   private simulatedFingerHint: FingerValue | null = null;
   private simPhase = 0;
@@ -314,15 +372,31 @@ export class CameraEngine {
     ctx.restore();
   }
 
-  private async acquireAudioStream(demoMode: boolean): Promise<MediaStream> {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    this.audioCtx = new AudioCtx({ sampleRate: 48000 });
-    if (this.audioCtx.state === 'suspended') {
-      await this.audioCtx.resume();
+  private async setupDirectPcmCapture(demoMode: boolean): Promise<void> {
+    const ctx = getUnlockedAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
     }
+    this.pcmSampleRate = ctx.sampleRate;
+    this.pcmChunks = [];
+    this.isCapturingAudio = false;
 
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const muteGain = ctx.createGain();
+    muteGain.gain.value = 0;
+
+    processor.onaudioprocess = (ev) => {
+      if (!this.isCapturingAudio) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      this.pcmChunks.push(new Float32Array(input));
+    };
+
+    processor.connect(muteGain);
+    muteGain.connect(ctx.destination);
+    this.scriptProcessor = processor;
+    this.muteGain = muteGain;
+
+    let usingMic = false;
     if (!demoMode && navigator.mediaDevices?.getUserMedia) {
       try {
         this.micStream = await navigator.mediaDevices.getUserMedia({
@@ -335,40 +409,44 @@ export class CameraEngine {
           },
           video: false,
         });
-        return this.micStream;
+        this.micSourceNode = ctx.createMediaStreamSource(this.micStream);
+        this.micSourceNode.connect(processor);
+        usingMic = true;
       } catch {
-        // Fallback to silent/demo track if mic is unavailable/denied
+        // Fall through to demo tone generator if mic denied/unavailable
       }
     }
 
-    const dest = this.audioCtx.createMediaStreamDestination();
-    const gain = this.audioCtx.createGain();
-    gain.gain.value = 0.012;
-    const osc = this.audioCtx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.value = 180;
-    osc.connect(gain);
-    gain.connect(dest);
-    osc.start();
+    if (!usingMic) {
+      const demoGain = ctx.createGain();
+      demoGain.gain.value = 0.03;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = 180;
+      osc.connect(demoGain);
+      demoGain.connect(processor);
+      osc.start();
 
-    this.demoAudioInterval = window.setInterval(() => {
-      if (!this.audioCtx) return;
-      const now = this.audioCtx.currentTime;
-      const pulseOsc = this.audioCtx.createOscillator();
-      const pulseGain = this.audioCtx.createGain();
-      pulseOsc.frequency.setValueAtTime(340, now);
-      pulseOsc.frequency.exponentialRampToValueAtTime(220, now + 0.18);
-      pulseGain.gain.setValueAtTime(0.001, now);
-      pulseGain.gain.linearRampToValueAtTime(0.22, now + 0.03);
-      pulseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-      pulseOsc.connect(pulseGain);
-      pulseGain.connect(dest);
-      pulseOsc.start(now);
-      pulseOsc.stop(now + 0.28);
-    }, 2800);
+      this.demoOsc = osc;
+      this.demoGain = demoGain;
 
-    this.micStream = dest.stream;
-    return dest.stream;
+      // Audible cue pulses in demo mode so speakers/tests verify clear audio
+      this.demoAudioInterval = window.setInterval(() => {
+        if (!this.isCapturingAudio) return;
+        const now = ctx.currentTime;
+        const pulseOsc = ctx.createOscillator();
+        const pulseGain = ctx.createGain();
+        pulseOsc.frequency.setValueAtTime(440, now);
+        pulseOsc.frequency.exponentialRampToValueAtTime(280, now + 0.16);
+        pulseGain.gain.setValueAtTime(0.001, now);
+        pulseGain.gain.linearRampToValueAtTime(0.32, now + 0.02);
+        pulseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        pulseOsc.connect(pulseGain);
+        pulseGain.connect(processor);
+        pulseOsc.start(now);
+        pulseOsc.stop(now + 0.25);
+      }, 1500);
+    }
   }
 
   async startSinglePassRecording(options: {
@@ -383,44 +461,84 @@ export class CameraEngine {
     const dims = getTargetDimensions(options.orientation);
     this.recordCanvas.width = dims.width;
     this.recordCanvas.height = dims.height;
-    this.avChunks = [];
-    this.audioChunks = [];
 
+    this.encodedVideoChunks = [];
+    this.encodedFrameCount = 0;
+    this.lastEncodedPerfMs = 0;
+    this.lastEncodedTimestampUs = -1;
+    this.videoChunks = [];
+
+    await this.setupDirectPcmCapture(options.demoMode);
     this.drawCleanRecordingFrame();
-    const canvasStream = this.recordCanvas.captureStream(30);
-    const audioStream = await this.acquireAudioStream(options.demoMode);
 
-    const combinedStream = new MediaStream([
-      ...canvasStream.getVideoTracks(),
-      ...audioStream.getAudioTracks(),
-    ]);
+    const useWebCodecs = await canUseLiveVideoEncoder(dims.width, dims.height);
 
-    const combinedMime = pickSupportedCombinedMimeType();
-    try {
-      this.avRecorder = combinedMime
-        ? new MediaRecorder(combinedStream, {
-            mimeType: combinedMime,
-            videoBitsPerSecond: 6_000_000,
-            audioBitsPerSecond: 128_000,
-          })
-        : new MediaRecorder(combinedStream, {
-            videoBitsPerSecond: 6_000_000,
-            audioBitsPerSecond: 128_000,
-          });
-    } catch {
-      this.avRecorder = new MediaRecorder(combinedStream);
+    if (useWebCodecs) {
+      try {
+        const encoder = new VideoEncoder({
+          output: (chunk, meta) => {
+            this.encodedVideoChunks.push({ chunk, meta });
+          },
+          error: () => {
+            options.onError('Video encoder error');
+          },
+        });
+        encoder.configure({
+          codec: 'avc1.42E01F',
+          width: dims.width,
+          height: dims.height,
+          bitrate: 3_500_000,
+          framerate: 30,
+          hardwareAcceleration: 'prefer-hardware',
+        });
+        this.liveVideoEncoder = encoder;
+
+        this.recordStartMs = performance.now();
+        this.isCapturingAudio = true;
+
+        const encodeNow = (now: number) => {
+          this.drawCleanRecordingFrame();
+          if (this.encodedFrameCount === 0 || now - this.lastEncodedPerfMs >= 33.0) {
+            const rawUs = Math.max(0, Math.round((now - this.recordStartMs) * 1000));
+            const tsUs =
+              this.encodedFrameCount === 0
+                ? 0
+                : Math.max(this.lastEncodedTimestampUs + 1000, rawUs);
+            this.lastEncodedTimestampUs = tsUs;
+            this.lastEncodedPerfMs = now;
+
+            try {
+              const vf = new VideoFrame(this.recordCanvas, {
+                timestamp: tsUs,
+                duration: 33_333,
+              });
+              encoder.encode(vf, { keyFrame: this.encodedFrameCount % 30 === 0 });
+              vf.close();
+              this.encodedFrameCount += 1;
+            } catch {
+              // Skip dropped frame safely
+            }
+          }
+          this.drawRaf = requestAnimationFrame(encodeNow);
+        };
+
+        this.drawRaf = requestAnimationFrame(encodeNow);
+        options.onConfirmedStart();
+        return;
+      } catch {
+        this.liveVideoEncoder = null;
+      }
     }
 
-    const audioOnlyMime = pickSupportedAudioMimeType();
+    // Fallback: video-only MediaRecorder + direct PCM audio capture
+    const canvasStream = this.recordCanvas.captureStream(30);
+    const mimeType = pickSupportedVideoOnlyMimeType();
     try {
-      this.audioSplitRecorder = audioOnlyMime
-        ? new MediaRecorder(audioStream, {
-            mimeType: audioOnlyMime,
-            audioBitsPerSecond: 128_000,
-          })
-        : new MediaRecorder(audioStream);
+      this.videoRecorder = mimeType
+        ? new MediaRecorder(canvasStream, { mimeType, videoBitsPerSecond: 4_000_000 })
+        : new MediaRecorder(canvasStream, { videoBitsPerSecond: 4_000_000 });
     } catch {
-      this.audioSplitRecorder = new MediaRecorder(audioStream);
+      this.videoRecorder = new MediaRecorder(canvasStream);
     }
 
     const loop = () => {
@@ -429,23 +547,21 @@ export class CameraEngine {
     };
     this.drawRaf = requestAnimationFrame(loop);
 
-    this.avRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) this.avChunks.push(e.data);
-    };
-    this.audioSplitRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) this.audioChunks.push(e.data);
+    this.videoRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) this.videoChunks.push(e.data);
     };
 
-    this.avRecorder.onstart = () => {
+    this.videoRecorder.onstart = () => {
       this.recordStartMs = performance.now();
+      this.isCapturingAudio = true;
       options.onConfirmedStart();
     };
-    this.avRecorder.onerror = () => {
-      options.onError('Recording encountered an interruption.');
+
+    this.videoRecorder.onerror = () => {
+      options.onError('Video recorder encountered an interruption.');
     };
 
-    this.audioSplitRecorder.start(200);
-    this.avRecorder.start(200);
+    this.videoRecorder.start(200);
   }
 
   getRecordingElapsedMs(): number {
@@ -453,10 +569,38 @@ export class CameraEngine {
     return Math.max(0, Math.round(performance.now() - this.recordStartMs));
   }
 
+  private assemblePcm(durationMs: number): Float32Array {
+    const totalRaw = this.pcmChunks.reduce((sum, c) => sum + c.length, 0);
+    const raw = new Float32Array(totalRaw);
+    let offset = 0;
+    for (const chunk of this.pcmChunks) {
+      raw.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const expectedSamples = Math.max(
+      1,
+      Math.round((durationMs / 1000) * this.pcmSampleRate),
+    );
+    if (raw.length === expectedSamples) return raw;
+
+    const aligned = new Float32Array(expectedSamples);
+    if (raw.length > expectedSamples) {
+      aligned.set(raw.subarray(0, expectedSamples));
+    } else if (raw.length > 0) {
+      aligned.set(raw, 0);
+      // Fill any tiny end-buffer gap (<85ms) with trailing sample to prevent clicks
+      const last = raw[raw.length - 1];
+      for (let i = raw.length; i < expectedSamples; i++) {
+        aligned[i] = last;
+      }
+    }
+    return aligned;
+  }
+
   async stopSinglePassRecording(): Promise<SinglePassCaptureResult> {
-    const avRecorder = this.avRecorder;
-    const audioRecorder = this.audioSplitRecorder;
-    const elapsed = this.getRecordingElapsedMs();
+    this.isCapturingAudio = false;
+    const elapsed = Math.max(400, this.getRecordingElapsedMs());
 
     if (this.drawRaf !== null) {
       cancelAnimationFrame(this.drawRaf);
@@ -464,40 +608,61 @@ export class CameraEngine {
     }
 
     const thumbnailDataUrl = this.captureThumbnailDataUrl();
+    const rawPcm = this.assemblePcm(elapsed);
+    const audioBlob = encodePcmToWavBlob(rawPcm, this.pcmSampleRate);
 
-    if (!avRecorder || avRecorder.state === 'inactive') {
-      await this.cleanupRecordingTracks();
+    if (this.liveVideoEncoder) {
+      const encoder = this.liveVideoEncoder;
+      this.liveVideoEncoder = null;
+      try {
+        await encoder.flush();
+        encoder.close();
+      } catch {
+        // Ignore close error
+      }
+      const chunks = [...this.encodedVideoChunks];
+      await this.cleanupAudioNodes();
+      this.recordStartMs = 0;
+
+      return {
+        encodedVideoChunks: chunks,
+        audioBlob,
+        rawPcm,
+        pcmSampleRate: this.pcmSampleRate,
+        durationMs: elapsed,
+        width: this.recordCanvas.width,
+        height: this.recordCanvas.height,
+        thumbnailDataUrl,
+      };
+    }
+
+    const recorder = this.videoRecorder;
+    if (!recorder || recorder.state === 'inactive') {
+      await this.cleanupAudioNodes();
+      this.videoRecorder = null;
+      this.recordStartMs = 0;
       throw new Error('Recorder was not active.');
     }
 
-    const videoPromise = new Promise<Blob>((resolve, reject) => {
-      avRecorder.onstop = () => {
-        const type = avRecorder.mimeType || 'video/webm';
-        resolve(new Blob(this.avChunks, { type }));
+    const videoBlob = await new Promise<Blob>((resolve, reject) => {
+      recorder.onstop = () => {
+        const type = recorder.mimeType || 'video/webm';
+        resolve(new Blob(this.videoChunks, { type }));
       };
-      avRecorder.onerror = () => reject(new Error('Video stop failed.'));
-      avRecorder.stop();
+      recorder.onerror = () => reject(new Error('Video stop failed.'));
+      recorder.stop();
     });
 
-    const audioPromise =
-      audioRecorder && audioRecorder.state !== 'inactive'
-        ? new Promise<Blob>((resolve) => {
-            audioRecorder.onstop = () => {
-              const type = audioRecorder.mimeType || 'audio/webm';
-              resolve(new Blob(this.audioChunks, { type }));
-            };
-            audioRecorder.onerror = () => resolve(new Blob(this.audioChunks));
-            audioRecorder.stop();
-          })
-        : Promise.resolve(new Blob(this.audioChunks));
-
-    const [videoBlob, audioBlob] = await Promise.all([videoPromise, audioPromise]);
-    await this.cleanupRecordingTracks();
+    await this.cleanupAudioNodes();
+    this.videoRecorder = null;
+    this.recordStartMs = 0;
 
     return {
       videoBlob,
       audioBlob,
-      durationMs: Math.max(400, elapsed),
+      rawPcm,
+      pcmSampleRate: this.pcmSampleRate,
+      durationMs: elapsed,
       width: this.recordCanvas.width,
       height: this.recordCanvas.height,
       thumbnailDataUrl,
@@ -505,31 +670,61 @@ export class CameraEngine {
   }
 
   async cancelSinglePassRecording(): Promise<void> {
+    this.isCapturingAudio = false;
     if (this.drawRaf !== null) {
       cancelAnimationFrame(this.drawRaf);
       this.drawRaf = null;
     }
-    if (this.avRecorder && this.avRecorder.state !== 'inactive') {
+    if (this.liveVideoEncoder) {
       try {
-        this.avRecorder.stop();
+        this.liveVideoEncoder.close();
+      } catch {
+        // ignore
+      }
+      this.liveVideoEncoder = null;
+    }
+    if (this.videoRecorder && this.videoRecorder.state !== 'inactive') {
+      try {
+        this.videoRecorder.stop();
       } catch {
         // ignore
       }
     }
-    if (this.audioSplitRecorder && this.audioSplitRecorder.state !== 'inactive') {
-      try {
-        this.audioSplitRecorder.stop();
-      } catch {
-        // ignore
-      }
-    }
-    await this.cleanupRecordingTracks();
+    this.videoRecorder = null;
+    this.recordStartMs = 0;
+    await this.cleanupAudioNodes();
   }
 
-  private async cleanupRecordingTracks(): Promise<void> {
+  private async cleanupAudioNodes(): Promise<void> {
     if (this.demoAudioInterval !== null) {
       clearInterval(this.demoAudioInterval);
       this.demoAudioInterval = null;
+    }
+    if (this.demoOsc) {
+      try {
+        this.demoOsc.stop();
+      } catch {
+        // ignore
+      }
+      this.demoOsc.disconnect();
+      this.demoOsc = null;
+    }
+    if (this.demoGain) {
+      this.demoGain.disconnect();
+      this.demoGain = null;
+    }
+    if (this.micSourceNode) {
+      this.micSourceNode.disconnect();
+      this.micSourceNode = null;
+    }
+    if (this.scriptProcessor) {
+      this.scriptProcessor.disconnect();
+      this.scriptProcessor.onaudioprocess = null;
+      this.scriptProcessor = null;
+    }
+    if (this.muteGain) {
+      this.muteGain.disconnect();
+      this.muteGain = null;
     }
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) {
@@ -537,13 +732,6 @@ export class CameraEngine {
       }
       this.micStream = null;
     }
-    if (this.audioCtx) {
-      await this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
-    this.avRecorder = null;
-    this.audioSplitRecorder = null;
-    this.recordStartMs = 0;
   }
 
   captureThumbnailDataUrl(): string {

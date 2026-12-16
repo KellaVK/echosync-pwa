@@ -1,8 +1,9 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { TIMING_CONSTANTS, computeAutoSyncPlan } from '../core/timing';
 import type { Orientation } from '../core/types';
+import { getUnlockedAudioContext } from './audioContext';
 import { decodeAudioBlob } from './audioEngine';
-import { getTargetDimensions } from './cameraEngine';
+import { getTargetDimensions, type EncodedVideoEntry } from './cameraEngine';
 
 export interface CompositeResult {
   blob: Blob;
@@ -11,12 +12,15 @@ export interface CompositeResult {
   durationMs: number;
   width: number;
   height: number;
-  pipeline: 'webcodecs-mp4' | 'mediarecorder-fallback';
+  pipeline: 'webcodecs-direct-mp4' | 'webcodecs-mp4' | 'mediarecorder-fallback';
 }
 
 export interface CompositeOptions {
-  soundBlob: Blob;
-  pictureBlob: Blob;
+  encodedVideoChunks?: EncodedVideoEntry[];
+  pictureBlob?: Blob;
+  soundBlob?: Blob;
+  rawPcm?: Float32Array;
+  pcmSampleRate?: number;
   soundDurationMs: number;
   pictureDurationMs: number;
   audioShiftMs?: number;
@@ -116,6 +120,19 @@ async function loadVideoElement(blob: Blob): Promise<HTMLVideoElement> {
     video.addEventListener('error', onErr);
   });
 
+  // Fix Chrome MediaRecorder WebM Infinity duration if encountered
+  if (video.duration === Infinity) {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        video.currentTime = 0;
+        resolve();
+      };
+      video.addEventListener('timeupdate', done, { once: true });
+      video.currentTime = 1e101;
+      setTimeout(done, 250);
+    });
+  }
+
   return video;
 }
 
@@ -159,17 +176,14 @@ export function buildTimeShiftedPcm(
   const delaySamples = Math.min(rawDelaySamples, outSamples);
   const trimSamples = Math.max(0, Math.round((audioTrimStartMs / 1000) * sampleRate));
 
-  // 1. Fill opening delay window with the trailing ambient audio from the end of sourcePcm
   if (delaySamples > 0) {
     const tailAvailable = Math.min(delaySamples, sourcePcm.length);
     const tailStart = sourcePcm.length - tailAvailable;
     for (let i = 0; i < delaySamples; i++) {
-      // If shift exceeds source length, wrap cleanly across available tail samples
       out[i] = sourcePcm[tailStart + (i % tailAvailable)];
     }
   }
 
-  // 2. Fill main shifted audio body
   const copyCount = Math.min(
     Math.max(0, outSamples - delaySamples),
     Math.max(0, sourcePcm.length - trimSamples),
@@ -178,7 +192,6 @@ export function buildTimeShiftedPcm(
     out[delaySamples + i] = sourcePcm[trimSamples + i];
   }
 
-  // 3. Apply a smooth 20 ms linear crossfade across the seam at `delaySamples`
   if (delaySamples > 0 && copyCount > 0) {
     const fadeLen = Math.min(Math.round(0.02 * sampleRate), delaySamples, copyCount);
     const tailEndSample = sourcePcm[sourcePcm.length - 1];
@@ -192,32 +205,209 @@ export function buildTimeShiftedPcm(
   return out;
 }
 
-async function decodeSplitAudio(options: CompositeOptions) {
-  try {
-    return await decodeAudioBlob(options.pictureBlob);
-  } catch {
-    return await decodeAudioBlob(options.soundBlob);
+function resampleMono(
+  rawChannel: Float32Array,
+  srcRate: number,
+  dstRate: number,
+): Float32Array {
+  if (srcRate === dstRate) return rawChannel;
+  const ratio = dstRate / srcRate;
+  const newLen = Math.max(1, Math.round(rawChannel.length * ratio));
+  const out = new Float32Array(newLen);
+  for (let i = 0; i < newLen; i++) {
+    const srcIdx = Math.min(rawChannel.length - 1, Math.floor(i / ratio));
+    out[i] = rawChannel[srcIdx];
   }
+  return out;
+}
+
+async function resolveAudioPcm(options: CompositeOptions): Promise<{
+  pcm: Float32Array;
+  sampleRate: number;
+  durationMs: number;
+}> {
+  if (options.rawPcm && options.rawPcm.length > 0 && options.pcmSampleRate) {
+    return {
+      pcm: options.rawPcm,
+      sampleRate: options.pcmSampleRate,
+      durationMs: options.soundDurationMs,
+    };
+  }
+  if (options.soundBlob) {
+    try {
+      const decoded = await decodeAudioBlob(options.soundBlob);
+      return {
+        pcm: decoded.audioBuffer.getChannelData(0),
+        sampleRate: decoded.audioBuffer.sampleRate,
+        durationMs: decoded.durationMs || options.soundDurationMs,
+      };
+    } catch {
+      // fall through
+    }
+  }
+  if (options.pictureBlob) {
+    const decoded = await decodeAudioBlob(options.pictureBlob);
+    return {
+      pcm: decoded.audioBuffer.getChannelData(0),
+      sampleRate: decoded.audioBuffer.sampleRate,
+      durationMs: decoded.durationMs || options.soundDurationMs,
+    };
+  }
+  throw new Error('No audio track available for composition.');
+}
+
+async function encodeShiftedAudioIntoMuxer(
+  muxer: Muxer<ArrayBufferTarget>,
+  rawPcm: Float32Array,
+  srcSampleRate: number,
+  audioCfg: { sampleRate: number; numberOfChannels: number },
+  audioDelayMs: number,
+  audioTrimStartMs: number,
+  targetDurationMs: number,
+): Promise<void> {
+  let encoderError: unknown = null;
+  const audioEncoder = new AudioEncoder({
+    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    error: (err) => {
+      encoderError = err;
+    },
+  });
+
+  audioEncoder.configure({
+    codec: 'mp4a.40.2',
+    sampleRate: audioCfg.sampleRate,
+    numberOfChannels: audioCfg.numberOfChannels,
+    bitrate: 128_000,
+  });
+
+  const resampled = resampleMono(rawPcm, srcSampleRate, audioCfg.sampleRate);
+  const shiftedSamples = buildTimeShiftedPcm(
+    resampled,
+    audioCfg.sampleRate,
+    audioDelayMs,
+    audioTrimStartMs,
+    targetDurationMs,
+  );
+
+  const chunkSize = Math.round(audioCfg.sampleRate * 0.1);
+  for (let offset = 0; offset < shiftedSamples.length; offset += chunkSize) {
+    const length = Math.min(chunkSize, shiftedSamples.length - offset);
+    const slice = shiftedSamples.slice(offset, offset + length);
+    let planarData: Float32Array<ArrayBuffer>;
+    if (audioCfg.numberOfChannels === 2) {
+      planarData = new Float32Array(new ArrayBuffer(length * 2 * 4));
+      planarData.set(slice, 0);
+      planarData.set(slice, length);
+    } else {
+      planarData = new Float32Array(new ArrayBuffer(length * 4));
+      planarData.set(slice);
+    }
+
+    const timestampUs = Math.round((offset / audioCfg.sampleRate) * 1_000_000);
+    const audioData = new AudioData({
+      format: 'f32-planar',
+      sampleRate: audioCfg.sampleRate,
+      numberOfFrames: length,
+      numberOfChannels: audioCfg.numberOfChannels,
+      timestamp: timestampUs,
+      data: planarData,
+    });
+    audioEncoder.encode(audioData);
+    audioData.close();
+  }
+
+  await audioEncoder.flush();
+  audioEncoder.close();
+  if (encoderError) throw encoderError;
+}
+
+async function composeDirectWebCodecs(
+  options: CompositeOptions,
+  audioCfg: { sampleRate: number; numberOfChannels: number },
+): Promise<CompositeResult> {
+  const chunks = options.encodedVideoChunks ?? [];
+  if (chunks.length === 0) {
+    throw new Error('No live encoded video chunks.');
+  }
+  const { width, height } = getTargetDimensions(options.orientation);
+  const { pcm, sampleRate, durationMs } = await resolveAudioPcm(options);
+  const plan = computeAutoSyncPlan(
+    durationMs,
+    options.pictureDurationMs || durationMs,
+    options.audioShiftMs ?? TIMING_CONSTANTS.DEFAULT_AUDIO_SHIFT_MS,
+  );
+
+  options.onProgress?.(0.35, 'Aligning audio & video…');
+
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(),
+    video: {
+      codec: 'avc',
+      width,
+      height,
+    },
+    audio: {
+      codec: 'aac',
+      numberOfChannels: audioCfg.numberOfChannels,
+      sampleRate: audioCfg.sampleRate,
+    },
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
+  });
+
+  const maxVideoUs = plan.outputDurationMs * 1000;
+  for (const entry of chunks) {
+    if (entry.chunk.timestamp <= maxVideoUs) {
+      muxer.addVideoChunk(entry.chunk, entry.meta);
+    }
+  }
+
+  options.onProgress?.(0.7, 'Encoding shifted audio…');
+  await encodeShiftedAudioIntoMuxer(
+    muxer,
+    pcm,
+    sampleRate,
+    audioCfg,
+    plan.audioDelayMs,
+    plan.audioTrimStartMs,
+    plan.outputDurationMs,
+  );
+
+  options.onProgress?.(0.95, 'Finalizing MP4…');
+  muxer.finalize();
+
+  const blob = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+  if (blob.size < 1024) throw new Error('MP4 output empty');
+
+  return {
+    blob,
+    mimeType: 'video/mp4',
+    fileName: `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`,
+    durationMs: plan.outputDurationMs,
+    width,
+    height,
+    pipeline: 'webcodecs-direct-mp4',
+  };
 }
 
 async function composeWithWebCodecs(
   options: CompositeOptions,
   audioCfg: { sampleRate: number; numberOfChannels: number },
 ): Promise<CompositeResult> {
+  if (!options.pictureBlob) {
+    throw new Error('Missing picture blob.');
+  }
   const { width, height } = getTargetDimensions(options.orientation);
-  const { audioBuffer, durationMs: decodedAudioMs } = await decodeSplitAudio(options);
-  const soundDur = Math.max(500, decodedAudioMs || options.soundDurationMs);
+  const { pcm, sampleRate, durationMs } = await resolveAudioPcm(options);
   const plan = computeAutoSyncPlan(
-    soundDur,
-    options.pictureDurationMs,
+    durationMs,
+    options.pictureDurationMs || durationMs,
     options.audioShiftMs ?? TIMING_CONSTANTS.DEFAULT_AUDIO_SHIFT_MS,
   );
   const targetDurationMs = plan.outputDurationMs;
 
   const video = await loadVideoElement(options.pictureBlob);
   const videoUrl = video.src;
-  video.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;opacity:0;pointer-events:none;';
-  document.body.appendChild(video);
 
   try {
     const muxer = new Muxer({
@@ -236,10 +426,11 @@ async function composeWithWebCodecs(
       firstTimestampBehavior: 'offset',
     });
 
+    let videoErr: unknown = null;
     const videoEncoder = new VideoEncoder({
       output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
       error: (err) => {
-        throw err;
+        videoErr = err;
       },
     });
 
@@ -252,68 +443,16 @@ async function composeWithWebCodecs(
       hardwareAcceleration: 'prefer-hardware',
     });
 
-    const audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: (err) => {
-        throw err;
-      },
-    });
-
-    audioEncoder.configure({
-      codec: 'mp4a.40.2',
-      sampleRate: audioCfg.sampleRate,
-      numberOfChannels: audioCfg.numberOfChannels,
-      bitrate: 128_000,
-    });
-
-    options.onProgress?.(0.15, 'Aligning audio offset…');
-    // Resample if audioBuffer.sampleRate differs from encoder sampleRate
-    const rawChannel = audioBuffer.getChannelData(0);
-    let resampled = rawChannel;
-    if (audioBuffer.sampleRate !== audioCfg.sampleRate) {
-      const ratio = audioCfg.sampleRate / audioBuffer.sampleRate;
-      const newLen = Math.max(1, Math.round(rawChannel.length * ratio));
-      resampled = new Float32Array(newLen);
-      for (let i = 0; i < newLen; i++) {
-        const srcIdx = Math.min(rawChannel.length - 1, Math.floor(i / ratio));
-        resampled[i] = rawChannel[srcIdx];
-      }
-    }
-
-    const monoSamples = buildTimeShiftedPcm(
-      resampled,
-      audioCfg.sampleRate,
+    options.onProgress?.(0.2, 'Encoding shifted audio…');
+    await encodeShiftedAudioIntoMuxer(
+      muxer,
+      pcm,
+      sampleRate,
+      audioCfg,
       plan.audioDelayMs,
       plan.audioTrimStartMs,
       targetDurationMs,
     );
-
-    const chunkSize = Math.round(audioCfg.sampleRate * 0.1);
-    for (let offset = 0; offset < monoSamples.length; offset += chunkSize) {
-      const length = Math.min(chunkSize, monoSamples.length - offset);
-      const slice = monoSamples.slice(offset, offset + length);
-      let planarData: Float32Array<ArrayBuffer>;
-      if (audioCfg.numberOfChannels === 2) {
-        planarData = new Float32Array(new ArrayBuffer(length * 2 * 4));
-        planarData.set(slice, 0);
-        planarData.set(slice, length);
-      } else {
-        planarData = new Float32Array(new ArrayBuffer(length * 4));
-        planarData.set(slice);
-      }
-
-      const timestampUs = Math.round((offset / audioCfg.sampleRate) * 1_000_000);
-      const audioData = new AudioData({
-        format: 'f32-planar',
-        sampleRate: audioCfg.sampleRate,
-        numberOfFrames: length,
-        numberOfChannels: audioCfg.numberOfChannels,
-        timestamp: timestampUs,
-        data: planarData,
-      });
-      audioEncoder.encode(audioData);
-      audioData.close();
-    }
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -334,25 +473,22 @@ async function composeWithWebCodecs(
         timestamp: f * frameIntervalUs,
         duration: frameIntervalUs,
       });
-      videoEncoder.encode(frame, { keyFrame: f % 60 === 0 });
+      videoEncoder.encode(frame, { keyFrame: f % 30 === 0 });
       frame.close();
 
       if (f % 10 === 0) {
-        options.onProgress?.(0.2 + 0.72 * (f / totalFrames), 'Composing frames…');
+        options.onProgress?.(0.3 + 0.65 * (f / totalFrames), 'Composing frames…');
       }
     }
 
-    options.onProgress?.(0.95, 'Finalizing MP4…');
-    await Promise.all([videoEncoder.flush(), audioEncoder.flush()]);
+    options.onProgress?.(0.96, 'Finalizing MP4…');
+    await videoEncoder.flush();
     videoEncoder.close();
-    audioEncoder.close();
+    if (videoErr) throw videoErr;
     muxer.finalize();
 
-    const buffer = muxer.target.buffer;
-    const blob = new Blob([buffer], { type: 'video/mp4' });
-    if (blob.size < 1024) {
-      throw new Error('MP4 output empty');
-    }
+    const blob = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+    if (blob.size < 1024) throw new Error('MP4 output empty');
 
     return {
       blob,
@@ -371,12 +507,14 @@ async function composeWithWebCodecs(
 async function composeWithMediaRecorderFallback(
   options: CompositeOptions,
 ): Promise<CompositeResult> {
+  if (!options.pictureBlob) {
+    throw new Error('Missing picture blob for fallback.');
+  }
   const { width, height } = getTargetDimensions(options.orientation);
-  const { audioBuffer, durationMs: decodedAudioMs } = await decodeSplitAudio(options);
-  const soundDur = Math.max(500, decodedAudioMs || options.soundDurationMs);
+  const { pcm, sampleRate, durationMs } = await resolveAudioPcm(options);
   const plan = computeAutoSyncPlan(
-    soundDur,
-    options.pictureDurationMs,
+    durationMs,
+    options.pictureDurationMs || durationMs,
     options.audioShiftMs ?? TIMING_CONSTANTS.DEFAULT_AUDIO_SHIFT_MS,
   );
   const targetDurationMs = plan.outputDurationMs;
@@ -386,24 +524,22 @@ async function composeWithMediaRecorderFallback(
   video.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;opacity:0;pointer-events:none;';
   document.body.appendChild(video);
 
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const audioCtx = new AudioCtx({ sampleRate: 48000 });
+  // Reuse already-unlocked AudioContext so iOS Safari never stays suspended!
+  const audioCtx = getUnlockedAudioContext();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
 
   try {
-    if (audioCtx.state === 'suspended') {
-      await audioCtx.resume();
-    }
-
+    const resampled = resampleMono(pcm, sampleRate, audioCtx.sampleRate);
     const shiftedPcm = buildTimeShiftedPcm(
-      audioBuffer.getChannelData(0),
-      48000,
+      resampled,
+      audioCtx.sampleRate,
       plan.audioDelayMs,
       plan.audioTrimStartMs,
       targetDurationMs,
     );
-    const shiftedBuffer = audioCtx.createBuffer(1, shiftedPcm.length, 48000);
+    const shiftedBuffer = audioCtx.createBuffer(1, shiftedPcm.length, audioCtx.sampleRate);
     shiftedBuffer.copyToChannel(new Float32Array(shiftedPcm), 0);
 
     const canvas = document.createElement('canvas');
@@ -435,7 +571,7 @@ async function composeWithMediaRecorderFallback(
 
     const recorder = new MediaRecorder(combinedStream, {
       mimeType,
-      videoBitsPerSecond: 5_000_000,
+      videoBitsPerSecond: 4_000_000,
       audioBitsPerSecond: 128_000,
     });
     const chunks: Blob[] = [];
@@ -493,7 +629,6 @@ async function composeWithMediaRecorderFallback(
   } finally {
     video.remove();
     URL.revokeObjectURL(videoUrl);
-    await audioCtx.close().catch(() => {});
   }
 }
 
@@ -505,10 +640,19 @@ export async function composeEchoSyncClip(
   const audioCfg = await getWebCodecsMp4Config(width, height);
 
   if (audioCfg) {
-    try {
-      return await composeWithWebCodecs(options, audioCfg);
-    } catch {
-      // Graceful fallback to synchronized MediaRecorder stream
+    if (options.encodedVideoChunks && options.encodedVideoChunks.length > 0) {
+      try {
+        return await composeDirectWebCodecs(options, audioCfg);
+      } catch {
+        // Fall through
+      }
+    }
+    if (options.pictureBlob) {
+      try {
+        return await composeWithWebCodecs(options, audioCfg);
+      } catch {
+        // Fall through to MediaRecorder fallback
+      }
     }
   }
 
