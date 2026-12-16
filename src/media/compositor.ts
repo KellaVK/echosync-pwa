@@ -219,6 +219,50 @@ function resampleMono(
   return out;
 }
 
+// Use the channel with the strongest sustained signal. Some captures have
+// speech only on one channel; blindly picking channel zero discards it.
+export function strongestAudioChannel(buffer: Pick<AudioBuffer, 'numberOfChannels' | 'getChannelData'>): Float32Array {
+  let best = new Float32Array(0) as Float32Array;
+  let bestScore = -1;
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const samples = buffer.getChannelData(channel);
+    let score = 0;
+    for (const sample of samples) {
+      if (Number.isFinite(sample)) score += sample * sample;
+    }
+    score /= Math.max(1, samples.length);
+    if (score > bestScore) {
+      best = samples;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+// Ignore tiny decoder noise and isolated spikes, without gating quiet speech.
+export function hasRecordedAudio(samples: Float32Array): boolean {
+  let nonSilent = 0;
+  for (const sample of samples) {
+    if (Number.isFinite(sample) && Math.abs(sample) >= 0.0001 && ++nonSilent >= 16) return true;
+  }
+  return false;
+}
+
+function requireAudio(samples: Float32Array, error: string): Float32Array {
+  if (!hasRecordedAudio(samples)) throw new Error(error);
+  return samples;
+}
+
+async function verifyExportAudio(blob: Blob): Promise<void> {
+  let decoded: Awaited<ReturnType<typeof decodeAudioBlob>>;
+  try {
+    decoded = await decodeAudioBlob(blob);
+  } catch {
+    throw new Error('Could not read audio in the exported clip.');
+  }
+  requireAudio(strongestAudioChannel(decoded.audioBuffer), 'The export contained no audible audio.');
+}
+
 async function decodeRecordedAudio(options: CompositeOptions) {
   try {
     return await decodeAudioBlob(options.pictureBlob);
@@ -313,7 +357,7 @@ async function composeWithWebCodecs(
 
     options.onProgress?.(0.15, 'Aligning audio offset…');
     const resampled = resampleMono(
-      audioBuffer.getChannelData(0),
+      requireAudio(strongestAudioChannel(audioBuffer), 'No audible microphone signal in the original recording.'),
       audioBuffer.sampleRate,
       audioCfg.sampleRate,
     );
@@ -326,6 +370,7 @@ async function composeWithWebCodecs(
       targetDurationMs,
     );
 
+    requireAudio(monoSamples, 'The offset left no audible audio in this clip.');
     const chunkSize = Math.round(audioCfg.sampleRate * 0.1);
     for (let offset = 0; offset < monoSamples.length; offset += chunkSize) {
       const length = Math.min(chunkSize, monoSamples.length - offset);
@@ -394,6 +439,7 @@ async function composeWithWebCodecs(
     const buffer = muxer.target.buffer;
     const blob = new Blob([buffer], { type: 'video/mp4' });
     if (blob.size < 1024) throw new Error('MP4 output empty');
+    await verifyExportAudio(blob);
 
     return {
       blob,
@@ -438,7 +484,7 @@ async function composeWithMediaRecorderFallback(
 
   try {
     const resampled = resampleMono(
-      audioBuffer.getChannelData(0),
+      requireAudio(strongestAudioChannel(audioBuffer), 'No audible microphone signal in the original recording.'),
       audioBuffer.sampleRate,
       audioCtx.sampleRate,
     );
@@ -449,6 +495,7 @@ async function composeWithMediaRecorderFallback(
       plan.audioTrimStartMs,
       targetDurationMs,
     );
+    requireAudio(shiftedPcm, 'The offset left no audible audio in this clip.');
     const shiftedBuffer = audioCtx.createBuffer(1, shiftedPcm.length, audioCtx.sampleRate);
     shiftedBuffer.copyToChannel(new Float32Array(shiftedPcm), 0);
 
@@ -529,6 +576,7 @@ async function composeWithMediaRecorderFallback(
     recorder.stop();
 
     const blob = await donePromise;
+    await verifyExportAudio(blob);
     const cleanMime = mimeType.split(';')[0];
     const ext = cleanMime.includes('mp4') ? 'mp4' : 'webm';
 

@@ -1,9 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureAudioContextRunning } from '../src/media/audioContext';
 import { CameraEngine } from '../src/media/cameraEngine';
-import { buildTimeShiftedPcm } from '../src/media/compositor';
+import { buildTimeShiftedPcm, hasRecordedAudio, strongestAudioChannel } from '../src/media/compositor';
 
 describe('EchoSync Audio Regression Checks', () => {
+  it('does not mistake silent encoded samples or an isolated click for usable audio', () => {
+    const pcm = new Float32Array(48000);
+    expect(hasRecordedAudio(pcm)).toBe(false);
+    pcm[100] = 0.5;
+    expect(hasRecordedAudio(pcm)).toBe(false);
+    pcm.fill(0.003, 200, 400);
+    expect(hasRecordedAudio(pcm)).toBe(true);
+  });
+
+  it('keeps speech on the right channel when the left channel is silent', () => {
+    const left = new Float32Array(1000);
+    const right = new Float32Array(1000).fill(0.02, 100, 200);
+    const chosen = strongestAudioChannel({
+      numberOfChannels: 2,
+      getChannelData: (channel) => channel ? right : left,
+    });
+    expect(chosen).toBe(right);
+    expect(hasRecordedAudio(buildTimeShiftedPcm(chosen, 1000, 150, 0, 1000))).toBe(true);
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

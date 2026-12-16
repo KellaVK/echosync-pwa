@@ -315,14 +315,56 @@ export class CameraEngine {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Microphone API unavailable. Enable Studio Demo Mode in settings to simulate audio.');
       }
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-        video: false,
-      });
+      // On iOS, use one native A/V session instead of adding a separate
+      // microphone session while the camera-only preview is active.
+      const ua = navigator.userAgent ?? '';
+      const ios = /iPhone|iPad|iPod/.test(ua) ||
+        (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+      if (ios && !this.isSimulated) {
+        this.stopPreviewStreamOnly();
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: this.facingMode },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+              frameRate: { ideal: 30 },
+            },
+            audio: true,
+          });
+          this.stream = stream;
+          this.micStream = new MediaStream(stream.getAudioTracks());
+          const videoTrack = stream.getVideoTracks()[0];
+          if (!videoTrack) throw new Error('The recording session returned no camera track.');
+          if (!this.micStream.getAudioTracks().some((track) => track.readyState === 'live')) {
+            throw new Error('The recording session returned no live microphone track.');
+          }
+          // Do not attach the microphone to the preview player.
+          this.videoEl.srcObject = new MediaStream([videoTrack]);
+          this.videoEl.muted = true;
+          this.videoEl.playsInline = true;
+          await this.videoEl.play();
+          await this.setLens(this.lens);
+          if (this.torchOn) {
+            await videoTrack.applyConstraints({
+              advanced: [{ torch: true } as unknown as MediaTrackConstraintSet],
+            }).catch(() => {});
+          }
+        } catch (err) {
+          this.micStream = null;
+          void this.startPreview();
+          throw err;
+        }
+      } else {
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        });
+      }
       if (this.micStream.getAudioTracks().length === 0) {
         throw new Error('Microphone stream returned no active audio tracks.');
       }
@@ -377,8 +419,6 @@ export class CameraEngine {
     this.recordCanvas.height = dims.height;
     this.avChunks = [];
 
-    this.drawCleanRecordingFrame();
-    const canvasStream = this.recordCanvas.captureStream(30);
     let audioStream: MediaStream;
     try {
       audioStream = await this.acquireAudioStream(options.demoMode);
@@ -401,6 +441,8 @@ export class CameraEngine {
       }
     }
 
+    this.drawCleanRecordingFrame();
+    const canvasStream = this.recordCanvas.captureStream(30);
     const combinedStream = new MediaStream([
       ...canvasStream.getVideoTracks(),
       ...audioStream.getAudioTracks(),
