@@ -20,11 +20,7 @@ import type {
   SessionSettings,
 } from './core/types';
 import { getUnlockedAudioContext } from './media/audioContext';
-import {
-  CameraEngine,
-  getLensZoomMultiplier,
-  type EncodedVideoEntry,
-} from './media/cameraEngine';
+import { CameraEngine, getLensZoomMultiplier } from './media/cameraEngine';
 import { composeEchoSyncClip } from './media/compositor';
 import { setupDialogPolyfills } from './ui/notifications';
 import { ReviewView } from './ui/reviewView';
@@ -83,9 +79,6 @@ class EchoSyncCameraApp {
   private isRecordingSinglePass = false;
   private isComposing = false;
   private composePromise: Promise<void> | null = null;
-  private lastEncodedChunks: EncodedVideoEntry[] | undefined;
-  private lastRawPcm: Float32Array | undefined;
-  private lastPcmSampleRate = 48000;
   private timerRaf: number | null = null;
   private focusFadeTimer: number | null = null;
   private livePhotoTapTimes: number[] = [];
@@ -303,22 +296,14 @@ class EchoSyncCameraApp {
     });
 
     this.reapplyOffsetBtn.addEventListener('click', async () => {
-      if (!this.lastRawPcm || (!this.lastEncodedChunks?.length && !this.mediaData?.pictureBlob)) {
-        return;
-      }
+      const videoBlob = this.mediaData?.pictureBlob;
+      if (!videoBlob) return;
       const snap = this.coordinator.snapshot;
       const dur = snap.soundDurationMs || this.selectedItem?.durationMs || 4000;
       this.reapplyOffsetBtn.disabled = true;
       this.reapplyOffsetBtn.textContent = 'Applying…';
       try {
-        await this.composeFromSinglePass(snap.attemptId, {
-          encodedVideoChunks: this.lastEncodedChunks,
-          videoBlob: this.mediaData?.pictureBlob,
-          audioBlob: this.mediaData?.soundBlob,
-          rawPcm: this.lastRawPcm,
-          pcmSampleRate: this.lastPcmSampleRate,
-          durationMs: dur,
-        });
+        await this.composeFromSinglePass(snap.attemptId, videoBlob, dur);
       } finally {
         this.reapplyOffsetBtn.disabled = false;
         this.reapplyOffsetBtn.textContent = 'Re-Apply Offset';
@@ -329,8 +314,6 @@ class EchoSyncCameraApp {
       await deleteDraftData();
       await deleteLocalExportData();
       this.mediaData = null;
-      this.lastEncodedChunks = undefined;
-      this.lastRawPcm = undefined;
       this.gallery = [];
       this.selectedItem = null;
       this.updateLastClipThumbnail();
@@ -399,10 +382,7 @@ class EchoSyncCameraApp {
     this.toggleDemoBtn.setAttribute('aria-pressed', String(this.settings.demoMode));
     this.valDemo.textContent = this.settings.demoMode ? 'On' : 'Off';
 
-    this.reapplyOffsetBtn.disabled = !(
-      this.lastRawPcm &&
-      (this.lastEncodedChunks?.length || this.mediaData?.pictureBlob)
-    );
+    this.reapplyOffsetBtn.disabled = !this.mediaData?.pictureBlob;
 
     const zoom = getLensZoomMultiplier(this.settings.lens);
     const mirror = this.camera.currentFacingMode === 'user' ? -1 : 1;
@@ -549,14 +529,9 @@ class EchoSyncCameraApp {
       const result = await this.camera.stopSinglePassRecording();
       if (!this.coordinator.isCurrentAttempt(attemptId)) return;
 
-      this.lastEncodedChunks = result.encodedVideoChunks;
-      this.lastRawPcm = result.rawPcm;
-      this.lastPcmSampleRate = result.pcmSampleRate;
-
       this.mediaData = {
         sessionId: snap.sessionId,
         pictureBlob: result.videoBlob,
-        soundBlob: result.audioBlob,
         thumbnailDataUrl: result.thumbnailDataUrl,
       };
       this.updateLastClipThumbnail(result.thumbnailDataUrl);
@@ -567,14 +542,11 @@ class EchoSyncCameraApp {
       await persistActiveManifest(this.coordinator.snapshot);
 
       this.isComposing = true;
-      this.composePromise = this.composeFromSinglePass(attemptId, {
-        encodedVideoChunks: result.encodedVideoChunks,
-        videoBlob: result.videoBlob,
-        audioBlob: result.audioBlob,
-        rawPcm: result.rawPcm,
-        pcmSampleRate: result.pcmSampleRate,
-        durationMs: result.durationMs,
-      });
+      this.composePromise = this.composeFromSinglePass(
+        attemptId,
+        result.videoBlob,
+        result.durationMs,
+      );
     } catch {
       this.coordinator.resetSession(this.settings.orientation, this.settings.lens);
     }
@@ -582,24 +554,14 @@ class EchoSyncCameraApp {
 
   private async composeFromSinglePass(
     attemptId: number,
-    source: {
-      encodedVideoChunks?: EncodedVideoEntry[];
-      videoBlob?: Blob;
-      audioBlob?: Blob;
-      rawPcm?: Float32Array;
-      pcmSampleRate?: number;
-      durationMs: number;
-    },
+    videoBlob: Blob,
+    durationMs: number,
   ): Promise<void> {
     try {
       const composed = await composeEchoSyncClip({
-        encodedVideoChunks: source.encodedVideoChunks,
-        pictureBlob: source.videoBlob,
-        soundBlob: source.audioBlob,
-        rawPcm: source.rawPcm,
-        pcmSampleRate: source.pcmSampleRate,
-        soundDurationMs: source.durationMs,
-        pictureDurationMs: source.durationMs,
+        pictureBlob: videoBlob,
+        soundDurationMs: durationMs,
+        pictureDurationMs: durationMs,
         audioShiftMs: this.settings.audioShiftMs,
         orientation: this.settings.orientation,
         onProgress: (fraction, label) => {
@@ -646,8 +608,28 @@ class EchoSyncCameraApp {
         await this.triggerDirectDownload(newItem);
       }
     } catch {
+      // Fallback: save raw recording if composition threw so the user never loses a take
+      const rawItem: GalleryItem = {
+        id: `vid-${Date.now()}`,
+        kind: 'video',
+        fileName: `IMG_${Math.floor(1000 + Math.random() * 9000)}.${videoBlob.type.includes('mp4') ? 'mp4' : 'webm'}`,
+        mimeType: videoBlob.type.split(';')[0] || 'video/mp4',
+        durationMs,
+        orientation: this.settings.orientation,
+        blob: videoBlob,
+        thumbnailDataUrl: this.mediaData?.thumbnailDataUrl ?? null,
+        favorite: false,
+        savedToDevice: false,
+        createdAt: Date.now(),
+      };
+      await saveGalleryItem(rawItem);
+      this.gallery = await loadGalleryItems();
+      this.selectedItem = rawItem;
+      this.updateLastClipThumbnail();
       if (this.reviewView.isOpen()) {
         this.reviewView.setRenderProgress(false);
+        this.reviewView.renderFilmstrip(this.gallery, rawItem.id);
+        this.reviewView.loadGalleryItem(rawItem);
       }
     } finally {
       this.isComposing = false;
@@ -696,16 +678,18 @@ class EchoSyncCameraApp {
     const item = this.selectedItem ?? this.gallery.at(-1);
     if (!item) return;
 
-    const cleanMime = item.mimeType.split(';')[0] || (item.kind === 'photo' ? 'image/jpeg' : 'video/mp4');
-    const isTouchDevice =
-      typeof window !== 'undefined' &&
-      (navigator.maxTouchPoints > 0 || window.matchMedia?.('(pointer: coarse)').matches);
+    const cleanMime =
+      item.mimeType.split(';')[0] || (item.kind === 'photo' ? 'image/jpeg' : 'video/mp4');
+    const isMobilePlatform =
+      typeof navigator !== 'undefined' &&
+      (/iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
     const file = new File([item.blob], item.fileName, { type: cleanMime });
 
-    // On iOS/iPadOS/mobile touch devices, call navigator.share({ files }) synchronously
-    // inside the tap handler with ONLY `files` so iOS shows "Save Video" / "Save Image" to Camera Roll.
+    // On iOS/iPadOS/Android, call navigator.share({ files }) synchronously
+    // inside the tap handler with ONLY `files` so iOS shows "Save Video" to Camera Roll.
     if (
-      isTouchDevice &&
+      isMobilePlatform &&
       typeof navigator.share === 'function' &&
       (!navigator.canShare || navigator.canShare({ files: [file] }))
     ) {

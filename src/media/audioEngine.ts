@@ -36,7 +36,7 @@ export async function decodeAudioBlob(blob: Blob): Promise<{
   durationMs: number;
 }> {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioCtx({ sampleRate: 48000 });
+  const ctx = new AudioCtx();
   try {
     const arrayBuffer = await blob.arrayBuffer();
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
