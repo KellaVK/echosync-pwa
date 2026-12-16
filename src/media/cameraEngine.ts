@@ -42,6 +42,19 @@ export function pickSupportedCombinedMimeType(): string {
   return '';
 }
 
+export function isIOSCameraBrowser(): boolean {
+  const ua = navigator.userAgent ?? '';
+  return /iPhone|iPad|iPod/.test(ua) ||
+    (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+export function cameraCoverCrop(vw: number, vh: number, width: number, height: number, zoom = 1) {
+  const scale = Math.min(vw / width, vh / height) / Math.max(1, zoom);
+  const sw = width * scale;
+  const sh = height * scale;
+  return { sx: (vw - sw) / 2, sy: (vh - sh) / 2, sw, sh };
+}
+
 export class CameraEngine {
   private stream: MediaStream | null = null;
   private videoEl: HTMLVideoElement;
@@ -272,33 +285,15 @@ export class CameraEngine {
       return;
     }
 
-    const vw = this.videoEl.videoWidth;
-    const vh = this.videoEl.videoHeight;
-    const targetRatio = width / height;
-    const sourceRatio = vw / vh;
+    this.renderLivePreview(ctx, width, height);
+  }
 
-    let sx = 0;
-    let sy = 0;
-    let sw = vw;
-    let sh = vh;
-
-    if (sourceRatio > targetRatio) {
-      sw = vh * targetRatio;
-      sx = (vw - sw) * 0.5;
-    } else {
-      sh = vw / targetRatio;
-      sy = (vh - sh) * 0.5;
-    }
-
-    const zoom = Math.max(1, getLensZoomMultiplier(this.lens));
-    if (zoom > 1) {
-      const zw = sw / zoom;
-      const zh = sh / zoom;
-      sx += (sw - zw) * 0.5;
-      sy += (sh - zh) * 0.5;
-      sw = zw;
-      sh = zh;
-    }
+  renderLivePreview(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
+    if (this.videoEl.readyState < 2 || !this.videoEl.videoWidth || !this.videoEl.videoHeight) return false;
+    const { sx, sy, sw, sh } = cameraCoverCrop(
+      this.videoEl.videoWidth, this.videoEl.videoHeight, width, height,
+      getLensZoomMultiplier(this.lens),
+    );
 
     ctx.save();
     ctx.filter = `brightness(${(1 + this.exposureBias * 0.35).toFixed(2)})`;
@@ -308,6 +303,7 @@ export class CameraEngine {
     }
     ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, width, height);
     ctx.restore();
+    return true;
   }
 
   private async acquireAudioStream(demoMode: boolean): Promise<MediaStream> {
@@ -317,10 +313,7 @@ export class CameraEngine {
       }
       // On iOS, use one native A/V session instead of adding a separate
       // microphone session while the camera-only preview is active.
-      const ua = navigator.userAgent ?? '';
-      const ios = /iPhone|iPad|iPod/.test(ua) ||
-        (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-      if (ios && !this.isSimulated) {
+      if (isIOSCameraBrowser() && !this.isSimulated) {
         this.stopPreviewStreamOnly();
         try {
           const stream = await navigator.mediaDevices.getUserMedia({

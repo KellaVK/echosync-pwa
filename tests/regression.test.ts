@@ -1,7 +1,7 @@
 import { computePicturePreservingPlan } from '../src/core/timing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureAudioContextRunning } from '../src/media/audioContext';
-import { CameraEngine } from '../src/media/cameraEngine';
+import { CameraEngine, cameraCoverCrop } from '../src/media/cameraEngine';
 import { buildShiftedAudioWithRoomTone, buildTimeShiftedPcm, hasRecordedAudio, strongestAudioChannel } from '../src/media/compositor';
 
 describe('EchoSync Audio Regression Checks', () => {
@@ -166,4 +166,13 @@ it('fills either edge from quiet room tone without moving speech or copying a lo
 it('does not invent noise when the source is silent', () => {
   const edited = buildShiftedAudioWithRoomTone(new Float32Array(3000), 1000, 0, 1000, 3000);
   expect(hasRecordedAudio(edited)).toBe(false);
+});
+
+it('fills the same viewfinder before and after iOS changes camera stream dimensions', () => {
+  for (const [w, h] of [[1920, 1080], [1080, 1920], [720, 1280]]) {
+    const crop = cameraCoverCrop(w, h, 390, 510);
+    expect(crop.sw / crop.sh).toBeCloseTo(390 / 510);
+    expect(crop.sx + crop.sw / 2).toBeCloseTo(w / 2);
+    expect(crop.sy + crop.sh / 2).toBeCloseTo(h / 2);
+  }
 });

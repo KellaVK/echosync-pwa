@@ -20,7 +20,7 @@ import type {
   SessionSettings,
 } from './core/types';
 import { getUnlockedAudioContext } from './media/audioContext';
-import { CameraEngine, getLensZoomMultiplier } from './media/cameraEngine';
+import { CameraEngine, isIOSCameraBrowser, getLensZoomMultiplier } from './media/cameraEngine';
 import { composeEchoSyncClip } from './media/compositor';
 import { setupDialogPolyfills } from './ui/notifications';
 import { ReviewView } from './ui/reviewView';
@@ -340,19 +340,33 @@ class EchoSyncCameraApp {
   }
 
   private startSimulatedLoop(): void {
+    const ios = isIOSCameraBrowser();
     const draw = () => {
-      if (this.camera.usingSimulatedFeed) {
-        const rect = this.viewfinderEl.getBoundingClientRect();
-        const w = Math.max(320, Math.round(rect.width || 390));
-        const h = Math.max(320, Math.round(rect.height || 640));
-        if (this.simCanvas.width !== w || this.simCanvas.height !== h) {
-          this.simCanvas.width = w;
-          this.simCanvas.height = h;
+      const demo = this.camera.usingSimulatedFeed;
+      const liveCanvas = ios && !demo && this.uiMode === 'video';
+      if (demo || liveCanvas) {
+        // Keep the last good frame during the iPhone's camera-to-A/V switch.
+        const ready = demo || (this.videoEl.readyState >= 2 &&
+          this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0);
+        if (ready) {
+          const scale = Math.min(2, window.devicePixelRatio || 1);
+          const w = Math.max(1, Math.round(this.viewfinderEl.clientWidth * scale));
+          const h = Math.max(1, Math.round(this.viewfinderEl.clientHeight * scale));
+          if (this.simCanvas.width !== w || this.simCanvas.height !== h) {
+            this.simCanvas.width = w;
+            this.simCanvas.height = h;
+          }
+          const ctx = this.simCanvas.getContext('2d');
+          if (ctx) {
+            if (demo) this.camera.renderSimulatedFrame(ctx, w, h, false);
+            else this.camera.renderLivePreview(ctx, w, h);
+            if (this.simCanvas.classList.contains('is-hidden')) {
+              this.simCanvas.classList.remove('is-hidden');
+            }
+          }
         }
-        const ctx = this.simCanvas.getContext('2d');
-        if (ctx) {
-          this.camera.renderSimulatedFrame(ctx, w, h, false);
-        }
+      } else if (!this.simCanvas.classList.contains('is-hidden')) {
+        this.simCanvas.classList.add('is-hidden');
       }
       requestAnimationFrame(draw);
     };
