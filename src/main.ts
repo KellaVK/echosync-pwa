@@ -60,6 +60,8 @@ class EchoSyncCameraApp {
   private settingsDialog = document.getElementById('dialog-settings') as HTMLDialogElement;
   private audioShiftInput = document.getElementById('input-audio-shift') as HTMLInputElement;
   private audioShiftValue = document.getElementById('audio-shift-value') as HTMLElement;
+  private toggleAutoSaveBtn = document.getElementById('btn-toggle-autosave') as HTMLButtonElement;
+  private valAutoSave = document.getElementById('val-autosave') as HTMLElement;
   private toggleOrientationBtn = document.getElementById('btn-toggle-orientation') as HTMLButtonElement;
   private valOrientation = document.getElementById('val-orientation') as HTMLElement;
   private toggleGridBtn = document.getElementById('btn-toggle-grid') as HTMLButtonElement;
@@ -224,6 +226,12 @@ class EchoSyncCameraApp {
       this.applySettingsToUI();
     });
 
+    this.toggleAutoSaveBtn.addEventListener('click', () => {
+      this.settings.autoSaveClip = !this.settings.autoSaveClip;
+      saveSettings(this.settings);
+      this.applySettingsToUI();
+    });
+
     this.toggleOrientationBtn.addEventListener('click', () => {
       if (this.isRecordingSinglePass) return;
       this.settings.orientation =
@@ -323,6 +331,8 @@ class EchoSyncCameraApp {
     const shiftSec = (this.settings.audioShiftMs / 1000).toFixed(2);
     this.audioShiftInput.value = String(this.settings.audioShiftMs);
     this.audioShiftValue.textContent = `${this.settings.audioShiftMs >= 0 ? '+' : ''}${shiftSec} s`;
+    this.toggleAutoSaveBtn.setAttribute('aria-pressed', String(this.settings.autoSaveClip));
+    this.valAutoSave.textContent = this.settings.autoSaveClip ? 'On' : 'Off';
     this.valOrientation.textContent = this.settings.orientation === 'portrait' ? '9:16' : '16:9';
 
     this.toggleGridBtn.setAttribute('aria-pressed', String(this.settings.showGrid));
@@ -497,6 +507,11 @@ class EchoSyncCameraApp {
         pictureDurationMs: durationMs,
         audioShiftMs: this.settings.audioShiftMs,
         orientation: this.settings.orientation,
+        onProgress: (fraction, label) => {
+          if (this.reviewView.isOpen()) {
+            this.reviewView.setRenderProgress(true, fraction, label);
+          }
+        },
       });
 
       if (!this.coordinator.isCurrentAttempt(attemptId)) return;
@@ -521,8 +536,27 @@ class EchoSyncCameraApp {
       await persistLastClip(this.lastClip);
       this.updateLastClipThumbnail();
       this.applySettingsToUI();
+
+      if (this.reviewView.isOpen()) {
+        this.reviewView.setRenderProgress(false);
+        this.reviewView.loadSources({
+          manifest: {
+            ...this.coordinator.snapshot,
+            soundDurationMs: composed.durationMs,
+            exportFileName: composed.fileName,
+            exportMimeType: composed.mimeType,
+          },
+          exportBlob: composed.blob,
+        });
+      }
+
+      if (this.settings.autoSaveClip) {
+        await this.triggerDirectDownload(composed.blob, composed.fileName);
+      }
     } catch {
-      // Fallback dual-track preview remains playable via mediaData
+      if (this.reviewView.isOpen()) {
+        this.reviewView.setRenderProgress(false);
+      }
     } finally {
       this.isComposing = false;
     }
@@ -586,24 +620,7 @@ class EchoSyncCameraApp {
     }
   }
 
-  private async handleSaveClip(): Promise<void> {
-    if (this.isComposing && this.composePromise) {
-      await this.composePromise;
-    }
-    if (this.lastPhotoDataUrl) {
-      const a = document.createElement('a');
-      a.href = this.lastPhotoDataUrl;
-      a.download = `IMG_${Math.floor(1000 + Math.random() * 9000)}.jpg`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return;
-    }
-
-    const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
-    if (!blob) return;
-
-    const fileName = this.lastClip?.fileName ?? `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`;
+  private async triggerDirectDownload(blob: Blob, fileName: string): Promise<void> {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -623,29 +640,67 @@ class EchoSyncCameraApp {
     });
   }
 
-  private async handleShareClip(): Promise<void> {
+  private async handleSaveClip(): Promise<void> {
     if (this.isComposing && this.composePromise) {
+      this.reviewView.setRenderProgress(true, 0.5, 'Finalizing MP4…');
       await this.composePromise;
+      this.reviewView.setRenderProgress(false);
     }
+    if (this.lastPhotoDataUrl) {
+      const a = document.createElement('a');
+      a.href = this.lastPhotoDataUrl;
+      a.download = `IMG_${Math.floor(1000 + Math.random() * 9000)}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+
     const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
     if (!blob) return;
 
     const fileName = this.lastClip?.fileName ?? `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`;
+    const isCoarseTouch =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(pointer: coarse)').matches;
     const file = new File([blob], fileName, { type: blob.type || 'video/mp4' });
 
+    // On iOS/mobile touch devices, native Share Sheet offers 1-tap "Save Video" directly to Photos
     if (
+      isCoarseTouch &&
       typeof navigator.share === 'function' &&
       (!navigator.canShare || navigator.canShare({ files: [file] }))
     ) {
       try {
         await navigator.share({ files: [file], title: fileName });
+        if (this.lastClip) {
+          this.lastClip.savedToDevice = true;
+          await persistLastClip(this.lastClip);
+        }
+        this.reviewView.updateReceipt({
+          ...this.coordinator.snapshot,
+          saveStatus: 'saved',
+        });
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
       }
     }
 
-    await this.handleSaveClip();
+    await this.triggerDirectDownload(blob, fileName);
+  }
+
+  private async handleShareClip(): Promise<void> {
+    if (this.isComposing && this.composePromise) {
+      this.reviewView.setRenderProgress(true, 0.5, 'Finalizing MP4…');
+      await this.composePromise;
+      this.reviewView.setRenderProgress(false);
+    }
+    const blob = this.lastClip?.blob ?? this.mediaData?.exportBlob;
+    if (!blob) return;
+
+    const fileName = this.lastClip?.fileName ?? `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`;
+    await this.triggerDirectDownload(blob, fileName);
   }
 
   private updateLastClipThumbnail(): void {

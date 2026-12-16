@@ -65,6 +65,7 @@ export interface SessionSettings {
   demoMode: boolean;
   audioShiftMs: number;
   pass2AudioPlayback: boolean;
+  autoSaveClip: boolean;
 }
 
 export interface SessionManifest {

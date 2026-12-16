@@ -115,7 +115,13 @@ async function seekVideoFrame(video: HTMLVideoElement, targetSec: number): Promi
   });
 }
 
-function buildTimeShiftedPcm(
+/**
+ * Builds time-shifted mono PCM audio.
+ * When `audioDelayMs > 0`, the trailing `audioDelayMs` of `sourcePcm` (ambient room noise
+ * captured at the end of the recording) fills the opening `0 .. delaySamples` window with a
+ * smooth 20 ms crossfade at the seam so ambient noise remains continuous from t=0.
+ */
+export function buildTimeShiftedPcm(
   sourcePcm: Float32Array,
   sampleRate: number,
   audioDelayMs: number,
@@ -124,16 +130,40 @@ function buildTimeShiftedPcm(
 ): Float32Array {
   const outSamples = Math.max(1, Math.round((outputDurationMs / 1000) * sampleRate));
   const out = new Float32Array(outSamples);
-  const delaySamples = Math.max(0, Math.round((audioDelayMs / 1000) * sampleRate));
+  if (sourcePcm.length === 0) return out;
+
+  const rawDelaySamples = Math.max(0, Math.round((audioDelayMs / 1000) * sampleRate));
+  const delaySamples = Math.min(rawDelaySamples, outSamples);
   const trimSamples = Math.max(0, Math.round((audioTrimStartMs / 1000) * sampleRate));
 
+  // 1. Fill opening delay window with the trailing ambient audio from the end of sourcePcm
+  if (delaySamples > 0) {
+    const tailAvailable = Math.min(delaySamples, sourcePcm.length);
+    const tailStart = sourcePcm.length - tailAvailable;
+    for (let i = 0; i < delaySamples; i++) {
+      // If shift exceeds source length, wrap cleanly across available tail samples
+      out[i] = sourcePcm[tailStart + (i % tailAvailable)];
+    }
+  }
+
+  // 2. Fill main shifted audio body
   const copyCount = Math.min(
     Math.max(0, outSamples - delaySamples),
     Math.max(0, sourcePcm.length - trimSamples),
   );
-
   for (let i = 0; i < copyCount; i++) {
     out[delaySamples + i] = sourcePcm[trimSamples + i];
+  }
+
+  // 3. Apply a smooth 20 ms linear crossfade across the seam at `delaySamples`
+  if (delaySamples > 0 && copyCount > 0) {
+    const fadeLen = Math.min(Math.round(0.02 * sampleRate), delaySamples, copyCount);
+    const tailEndSample = sourcePcm[sourcePcm.length - 1];
+    for (let i = 0; i < fadeLen; i++) {
+      const alpha = (i + 1) / (fadeLen + 1);
+      const bodyVal = out[delaySamples + i];
+      out[delaySamples + i] = tailEndSample * (1 - alpha) + bodyVal * alpha;
+    }
   }
 
   return out;

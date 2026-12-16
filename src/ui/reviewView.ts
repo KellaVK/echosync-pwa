@@ -180,6 +180,20 @@ export class ReviewView {
     this.screen.classList.remove('is-hidden');
   }
 
+  isOpen(): boolean {
+    return !this.screen.classList.contains('is-hidden');
+  }
+
+  setRenderProgress(active: boolean, fraction = 0, label = 'Preparing video…'): void {
+    if (active) {
+      this.receiptEl.classList.remove('is-hidden', 'is-error');
+      const pct = Math.max(5, Math.min(99, Math.round(fraction * 100)));
+      this.receiptEl.textContent = `${label} ${pct}%`;
+    } else if (this.receiptEl.textContent?.includes('%')) {
+      this.receiptEl.classList.add('is-hidden');
+    }
+  }
+
   hide(): void {
     this.pause();
     this.screen.classList.add('is-hidden');
@@ -193,11 +207,11 @@ export class ReviewView {
 
     if (manifest.saveStatus === 'saved') {
       this.receiptEl.classList.remove('is-hidden', 'is-error');
-      this.receiptEl.textContent = 'Saved to device.';
+      this.receiptEl.textContent = 'Saved video.';
     } else if (manifest.saveStatus === 'failed') {
       this.receiptEl.classList.remove('is-hidden');
       this.receiptEl.classList.add('is-error');
-      this.receiptEl.textContent = 'Save failed. Try Share.';
+      this.receiptEl.textContent = 'Save failed. Try Download / Share.';
     } else {
       this.receiptEl.classList.add('is-hidden');
     }

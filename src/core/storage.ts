@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS: SessionSettings = {
   demoMode: false,
   audioShiftMs: 1500,
   pass2AudioPlayback: false,
+  autoSaveClip: false,
 };
 
 export function loadSettings(): SessionSettings {
