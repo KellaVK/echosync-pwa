@@ -4,7 +4,7 @@ import type { Orientation } from '../core/types';
 import { ensureAudioContextRunning, getUnlockedAudioContext } from './audioContext';
 import { decodeAudioBlob } from './audioEngine';
 import { getTargetDimensions } from './cameraEngine';
-import type { EncodedPicture } from './mp4Picture';
+import type { EncodedAudio, EncodedAudioPacket, EncodedMedia, EncodedPicture } from './mp4Picture';
 
 export interface CompositeResult {
   blob: Blob;
@@ -326,6 +326,63 @@ function requireAudio(samples: Float32Array, error: string): Float32Array {
   return samples;
 }
 
+/**
+ * Cuts the trailing `shiftMs` of encoded AAC packets off the end and tacks them onto the front
+ * (when `shiftMs > 0`), or trims the leading `|shiftMs|` packets (when `shiftMs < 0`).
+ */
+export function rotateAudioPackets(
+  packets: readonly EncodedAudioPacket[],
+  shiftMs: number,
+): EncodedAudioPacket[] {
+  if (packets.length === 0 || shiftMs === 0) return [...packets];
+  const shiftUs = Math.round(Math.abs(shiftMs) * 1000);
+
+  if (shiftMs > 0) {
+    let tailUs = 0;
+    let cutIdx = packets.length;
+    while (cutIdx > 1 && tailUs < shiftUs) {
+      cutIdx -= 1;
+      tailUs += packets[cutIdx].durationUs;
+    }
+    return [...packets.slice(cutIdx), ...packets.slice(0, cutIdx)];
+  }
+
+  let headUs = 0;
+  let trimIdx = 0;
+  while (trimIdx < packets.length - 1 && headUs < shiftUs) {
+    headUs += packets[trimIdx].durationUs;
+    trimIdx += 1;
+  }
+  return packets.slice(trimIdx);
+}
+
+function appendRawVideoToMuxer(muxer: Muxer<ArrayBufferTarget>, picture: EncodedPicture): number {
+  let count = 0;
+  for (const [i, sample] of picture.samples.entries()) {
+    muxer.addVideoChunkRaw(
+      sample.data,
+      sample.key ? 'key' : 'delta',
+      sample.pts,
+      sample.duration,
+      i === 0
+        ? {
+            decoderConfig: {
+              codec: picture.codec,
+              codedWidth: picture.width,
+              codedHeight: picture.height,
+              description: picture.description,
+            },
+          }
+        : undefined,
+      sample.offset,
+    );
+    count += 1;
+  }
+  return count;
+}
+
+const SILENT_EXPORT_ERROR = 'The export contained no audible audio.';
+
 async function verifyExportAudio(blob: Blob): Promise<void> {
   let decoded: Awaited<ReturnType<typeof decodeAudioBlob>>;
   try {
@@ -333,7 +390,98 @@ async function verifyExportAudio(blob: Blob): Promise<void> {
   } catch {
     throw new Error('Could not read audio in the exported clip.');
   }
-  requireAudio(strongestAudioChannel(decoded.audioBuffer), 'The export contained no audible audio.');
+  requireAudio(strongestAudioChannel(decoded.audioBuffer), SILENT_EXPORT_ERROR);
+}
+
+/**
+ * Pure zero-reencode MP4 remux: preserves original H.264 video packets and moves the trailing
+ * `shiftMs` of AAC packets to the front without decoding or re-encoding either stream.
+ */
+export function remuxMp4WithRotatedAudio(
+  picture: EncodedPicture,
+  audio: EncodedAudio,
+  shiftMs: number,
+): ArrayBuffer {
+  const rotated = rotateAudioPackets(audio.samples, shiftMs);
+  if (rotated.length === 0) {
+    throw new Error('The offset left no audio packets in this clip.');
+  }
+
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(),
+    video: {
+      codec: 'avc',
+      width: picture.width,
+      height: picture.height,
+      ...(picture.rotation ? { rotation: picture.rotation } : {}),
+    },
+    audio: {
+      codec: 'aac',
+      numberOfChannels: audio.numberOfChannels,
+      sampleRate: audio.sampleRate,
+    },
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
+  });
+
+  appendRawVideoToMuxer(muxer, picture);
+
+  let audioTsUs = 0;
+  for (let i = 0; i < rotated.length; i++) {
+    const packet = rotated[i];
+    muxer.addAudioChunkRaw(
+      packet.data,
+      'key',
+      audioTsUs,
+      packet.durationUs,
+      i === 0
+        ? {
+            decoderConfig: {
+              codec: audio.codec,
+              sampleRate: audio.sampleRate,
+              numberOfChannels: audio.numberOfChannels,
+              description: audio.description,
+            },
+          }
+        : undefined,
+    );
+    audioTsUs += packet.durationUs;
+  }
+
+  muxer.finalize();
+  return muxer.target.buffer;
+}
+
+async function composeWithRawMp4Remux(
+  options: CompositeOptions,
+  media: EncodedMedia,
+): Promise<CompositeResult> {
+  if (!media.audio || media.audio.samples.length === 0) {
+    throw new Error('No copyable AAC audio track in MP4.');
+  }
+  const shiftMs = options.audioShiftMs ?? TIMING_CONSTANTS.DEFAULT_AUDIO_SHIFT_MS;
+  const totalAudioUs = media.audio.samples.reduce((sum, p) => sum + p.durationUs, 0);
+  if (totalAudioUs <= Math.abs(shiftMs) * 1000 + 100_000) {
+    throw new Error('Clip shorter than requested shift; use sample-level PCM shift.');
+  }
+
+  options.onProgress?.(0.35, 'Reattaching shifted audio…');
+  const buffer = remuxMp4WithRotatedAudio(media.picture, media.audio, shiftMs);
+  const blob = new Blob([buffer], { type: 'video/mp4' });
+  if (blob.size < 1024) throw new Error('MP4 output empty');
+
+  options.onProgress?.(0.85, 'Verifying audio track…');
+  await verifyExportAudio(blob);
+
+  return {
+    blob,
+    mimeType: 'video/mp4',
+    fileName: `IMG_${Math.floor(1000 + Math.random() * 9000)}.mp4`,
+    durationMs: media.picture.durationMs || options.pictureDurationMs,
+    width: media.picture.width,
+    height: media.picture.height,
+    pipeline: 'mp4-audio-only',
+  };
 }
 
 async function decodeRecordedAudio(options: CompositeOptions) {
@@ -379,6 +527,7 @@ async function composeWithWebCodecs(
         codec: 'avc',
         width,
         height,
+        ...(picture?.rotation ? { rotation: picture.rotation } : {}),
       },
       audio: {
         codec: 'aac',
@@ -417,7 +566,7 @@ async function composeWithWebCodecs(
       audioCfg.sampleRate,
     );
 
-    const monoSamples = buildShiftedAudioWithRoomTone(
+    const monoSamples = buildTimeShiftedPcm(
       resampled,
       audioCfg.sampleRate,
       plan.audioDelayMs,
@@ -455,12 +604,7 @@ async function composeWithWebCodecs(
 
     if (picture) {
       options.onProgress?.(0.6, 'Keeping original video…');
-      for (const [i, sample] of picture.samples.entries()) {
-        muxer.addVideoChunkRaw(sample.data, sample.key ? 'key' : 'delta', sample.pts, sample.duration,
-          i === 0 ? { decoderConfig: { codec: picture.codec, codedWidth: width, codedHeight: height, description: picture.description } } : undefined,
-          sample.offset);
-        videoChunkCount += 1;
-      }
+      videoChunkCount += appendRawVideoToMuxer(muxer, picture);
     } else {
       if (!video) throw new Error('Video required for frame rendering.');
       videoEncoder = new VideoEncoder({
@@ -572,7 +716,7 @@ async function composeWithMediaRecorderFallback(
       audioBuffer.sampleRate,
       audioCtx.sampleRate,
     );
-    const shiftedPcm = buildShiftedAudioWithRoomTone(
+    const shiftedPcm = buildTimeShiftedPcm(
       resampled,
       audioCtx.sampleRate,
       plan.audioDelayMs,
@@ -679,23 +823,37 @@ async function composeWithMediaRecorderFallback(
   }
 }
 
+async function looksLikeMp4(blob: Blob): Promise<boolean> {
+  if (blob.type.includes('mp4')) return true;
+  if (blob.size < 12) return false;
+  const head = new Uint8Array(await blob.slice(4, 8).arrayBuffer());
+  return head[0] === 0x66 && head[1] === 0x74 && head[2] === 0x79 && head[3] === 0x70;
+}
+
 export async function composeEchoSyncClip(
   options: CompositeOptions,
 ): Promise<CompositeResult> {
   options.onProgress?.(0.05, 'Checking media tracks…');
-  // The offset only affects audio, for either direction. Keep the rendering
-  // fallback for WebM, unsupported MP4 layouts, or browsers without an AAC encoder.
-  if (options.pictureBlob.type.includes('mp4') &&
-      options.pictureBlob.size <= 64 * 1024 * 1024) {
-    const audioOnlyCfg = await pickAudioEncoderConfig();
-    if (audioOnlyCfg) {
+  if (options.pictureBlob.size <= 64 * 1024 * 1024 && await looksLikeMp4(options.pictureBlob)) {
+    try {
+      const { readEncodedMedia } = await import('./mp4Picture');
+      const media = readEncodedMedia(await options.pictureBlob.arrayBuffer());
       try {
-        const { readEncodedPicture } = await import('./mp4Picture');
-        const picture = readEncodedPicture(await options.pictureBlob.arrayBuffer());
-        return await composeWithWebCodecs(options, audioOnlyCfg, picture);
-      } catch {
-        // Fall back to the existing frame compositor, never an unedited export.
+        return await composeWithRawMp4Remux(options, media);
+      } catch (remuxErr) {
+        if (remuxErr instanceof Error && remuxErr.message === SILENT_EXPORT_ERROR) {
+          throw new Error('No audible microphone signal in the original recording.');
+        }
+        const audioOnlyCfg = await pickAudioEncoderConfig();
+        if (audioOnlyCfg) {
+          return await composeWithWebCodecs(options, audioOnlyCfg, media.picture);
+        }
       }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'No audible microphone signal in the original recording.') {
+        throw err;
+      }
+      // Fall back to full compositor for non-copyable MP4 layouts
     }
   }
   const { width, height } = getTargetDimensions(options.orientation);
