@@ -15,7 +15,8 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "mp4-muxer": "^5.2.2"
+    "mp4-muxer": "^5.2.2",
+    "mp4box": "2.6.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

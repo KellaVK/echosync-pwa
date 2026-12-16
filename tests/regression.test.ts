@@ -1,7 +1,8 @@
+import { computePicturePreservingPlan } from '../src/core/timing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureAudioContextRunning } from '../src/media/audioContext';
 import { CameraEngine } from '../src/media/cameraEngine';
-import { buildTimeShiftedPcm, hasRecordedAudio, strongestAudioChannel } from '../src/media/compositor';
+import { buildShiftedAudioWithRoomTone, buildTimeShiftedPcm, hasRecordedAudio, strongestAudioChannel } from '../src/media/compositor';
 
 describe('EchoSync Audio Regression Checks', () => {
   it('does not mistake silent encoded samples or an isolated click for usable audio', () => {
@@ -130,4 +131,39 @@ describe('EchoSync Audio Regression Checks', () => {
     expect(shifted[1700]).toBeCloseTo(0.65, 4);
     expect(shifted[2050]).toBeCloseTo(0.65, 4);
   });
+});
+
+it('moves speech later by the selected amount without shortening the picture', () => {
+  const plan = computePicturePreservingPlan(5000, 1500);
+  const source = new Float32Array(5000).fill(0.004);
+  source.fill(0.5, 2000, 2200);
+  const shifted = buildShiftedAudioWithRoomTone(source, 1000, plan.audioDelayMs, plan.audioTrimStartMs, plan.outputDurationMs);
+  expect(shifted.length).toBe(5000);
+  expect(shifted[3499]).toBeCloseTo(0.004);
+  expect(shifted[3500]).toBe(0.5);
+  expect(shifted[2000]).toBeCloseTo(0.004);
+  expect(computePicturePreservingPlan(5000, -1500)).toEqual({
+    audioDelayMs: 0, audioTrimStartMs: 1500, outputDurationMs: 5000,
+  });
+});
+
+
+it('fills either edge from quiet room tone without moving speech or copying a loud tail', () => {
+  const sr = 1000;
+  const source = new Float32Array(5000);
+  source.fill(0.004, 700, 1150);
+  source.fill(0.5, 2500, 2650);
+  source.fill(0.4, 4750);
+  const advanced = buildShiftedAudioWithRoomTone(source, sr, 0, 1500, 5000);
+  expect(advanced.length).toBe(5000);
+  expect(advanced[1000]).toBe(0.5);
+  expect(advanced[4500]).toBeCloseTo(0.004);
+  const delayed = buildShiftedAudioWithRoomTone(source, sr, 500, 0, 5000);
+  expect(delayed[100]).toBeCloseTo(0.004);
+  expect(delayed[3000]).toBe(0.5);
+});
+
+it('does not invent noise when the source is silent', () => {
+  const edited = buildShiftedAudioWithRoomTone(new Float32Array(3000), 1000, 0, 1000, 3000);
+  expect(hasRecordedAudio(edited)).toBe(false);
 });

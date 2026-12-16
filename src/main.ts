@@ -374,9 +374,11 @@ class EchoSyncCameraApp {
     this.appEl.dataset.mode = this.uiMode;
     this.gridEl.classList.toggle('is-hidden', !this.settings.showGrid);
 
-    const shiftSec = (this.settings.audioShiftMs / 1000).toFixed(2);
+    const shiftSec = (Math.abs(this.settings.audioShiftMs) / 1000).toFixed(2);
     this.audioShiftInput.value = String(this.settings.audioShiftMs);
-    this.audioShiftValue.textContent = `${this.settings.audioShiftMs >= 0 ? '+' : ''}${shiftSec} s`;
+    this.audioShiftValue.textContent = this.settings.audioShiftMs === 0
+      ? 'Off'
+      : `${shiftSec} s ${this.settings.audioShiftMs > 0 ? 'later' : 'earlier'}`;
     this.toggleAutoSaveBtn.setAttribute('aria-pressed', String(this.settings.autoSaveClip));
     this.valAutoSave.textContent = this.settings.autoSaveClip ? 'On' : 'Off';
     this.valOrientation.textContent = this.settings.orientation === 'portrait' ? '9:16' : '16:9';

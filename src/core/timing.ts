@@ -298,3 +298,13 @@ export function formatTimeDetailed(ms: number): string {
   const centis = Math.floor((clamped % 1000) / 10);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}`;
 }
+
+/** Positive settings play speech later; negative values advance it. */
+export function computePicturePreservingPlan(pictureDurationMs: number, shiftMs: number): AutoSyncPlan {
+  const delay = Number.isFinite(shiftMs) ? Math.round(shiftMs) : 0;
+  return {
+    audioDelayMs: Math.max(0, delay),
+    audioTrimStartMs: Math.max(0, -delay),
+    outputDurationMs: Math.max(500, Math.round(pictureDurationMs)),
+  };
+}
